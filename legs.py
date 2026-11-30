@@ -6,7 +6,7 @@
   python legs.py check           サーボを 1 個ずつ +10deg 動かして ID と向きを確認
   python legs.py ankle           足首だけ: ピッチ/ロールを逆運動学で動かして確認
   python legs.py squat           ホーム姿勢 -> 屈伸 -> ホーム -> 脱力
-  オプション: --port COM8  --amp 15 (屈伸の深さ[deg])  --keep (終了時に脱力しない)
+  オプション: --port COM5  --baud 1250000  --amp 15 (屈伸の深さ[deg])  --keep (終了時に脱力しない)
 
 2 つの層に分けている:
   関節空間 (pose)   : hip_pitch, knee, ankle_pitch, ankle_roll ... 人が考える角度
@@ -275,7 +275,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("command", choices=["scan", "calib", "check", "ankle", "squat"])
     p.add_argument("--port", default="COM5")
-    p.add_argument("--baud", type=int, default=115200)
+    p.add_argument("--baud", type=int, default=1250000)
     p.add_argument("--amp", type=float, default=15.0, help="屈伸/足首テストの角度 [deg]")
     p.add_argument("--repeat", type=int, default=3)
     p.add_argument("--keep", action="store_true", help="終了時に脱力しない")
