@@ -11,7 +11,7 @@
 2 つの層に分けている:
   関節空間 (pose)   : hip_pitch, knee, ankle_pitch, ankle_roll ... 人が考える角度
   サーボ空間 (servo): 実際の 13 個のモータの角度
-  足首以外は 関節角 = モータ角。足首は ankle.py の逆運動学で 2 モータ角に変換する。
+  足首以外は 関節角 = モータ角。足首は ankle_IK.py の逆運動学で 2 モータ角に変換する。
 
 関節角の向きの約束:
   hip_pitch  + : 太ももが前に上がる
@@ -20,12 +20,12 @@
   ankle_roll + : 足裏の左端が上がる
   hip_roll   + : ロボットから見て右に倒れる方向
   yaw  系    + : 上から見て左回り
-足首モータの + は「つま先を上げる向きにクランクが回る方向」(ankle.py 参照)。
+足首モータの + は「つま先を上げる向きにクランクが回る方向」(ankle_IK.py 参照)。
 """
 import argparse
 import time
 
-from ankle import LEFT_ANKLE_GEOM, RIGHT_ANKLE_GEOM, ParallelAnkle
+from ankle_IK import LEFT_ANKLE_GEOM, RIGHT_ANKLE_GEOM, ParallelAnkle
 from ics import ICSBus
 
 # ---------------------------------------------------------------------------
@@ -274,7 +274,7 @@ def cmd_squat(bus, args):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("command", choices=["scan", "calib", "check", "ankle", "squat"])
-    p.add_argument("--port", default="COM8")
+    p.add_argument("--port", default="COM5")
     p.add_argument("--baud", type=int, default=115200)
     p.add_argument("--amp", type=float, default=15.0, help="屈伸/足首テストの角度 [deg]")
     p.add_argument("--repeat", type=int, default=3)
