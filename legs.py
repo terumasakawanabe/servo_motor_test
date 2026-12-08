@@ -1,12 +1,20 @@
 """人型ロボット下半身 13 軸 テスト用スクリプト (足首は並列リンク)
 
 使い方 (必ずロボットを吊るす/台に載せた状態で):
-  python legs.py scan            つながっているサーボの ID を探す
+  python legs.py scan            R/L 両方のポートでサーボの ID を探し、SERVOS 表と食い違いがないか確認
   python legs.py calib           手で直立姿勢にして offset を測る
-  python legs.py check           サーボを 1 個ずつ +10deg 動かして ID と向きを確認
-  python legs.py ankle           足首だけ: ピッチ/ロールを逆運動学で動かして確認
-  python legs.py squat           ホーム姿勢 -> 屈伸 -> ホーム -> 脱力
-  オプション: --port COM5  --baud 1250000  --amp 15 (屈伸の深さ[deg])  --keep (終了時に脱力しない)
+  python legs.py check           サーボを 1 個ずつ +10deg 動かして ID と向きを確認 (--id 4 で ID 4 だけ)
+  python legs.py ankle_IK           足首だけ: ピッチ/ロールを逆運動学で動かして確認
+  python legs.py squat           ホーム姿勢 -> 屈伸 -> ホーム -> 脱力 <-ひとまずいらないのでコメントアウト
+  python legs.py record          全軸脱力 -> 手で動かした関節角を CSV に記録し、可動域を表示 (Ctrl+C で終了)
+  python legs.py report FILE     記録した CSV から可動域を計算し直す (サーボ不要。向き/オフセットを直した後に)
+  python legs.py ankle_meas --side L   足首を脱力 -> 手で傾けてスマホで測った角度とモータ角を組で記録 -> 式を当てはめる
+  python legs.py ankle_fit FILE  ankle_meas の CSV から式を当てはめ直す (サーボ不要)
+  オプション: --port-r COM5 --port-l COM6 (none でその側を使わない)  --baud 1250000
+             --amp 15 (屈伸の深さ[deg])  --keep (終了時に脱力しない)
+
+右半身と左半身は電源基板が別なので、USB アダプタ (= COM ポート) も別になっている。
+どのサーボがどちらのポートにつながっているかは SERVOS 表の「系統」欄 (R / L) で決める。
 
 2 つの層に分けている:
   関節空間 (pose)   : hip_pitch, knee, ankle_pitch, ankle_roll ... 人が考える角度
@@ -23,32 +31,66 @@
 足首モータの + は「つま先を上げる向きにクランクが回る方向」(ankle_IK.py 参照)。
 """
 import argparse
+import csv
+import math
+import os
+import sys
 import time
+from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
+import serial
+from serial.tools import list_ports
+
+import ankle_fit
 from ankle_IK import LEFT_ANKLE_GEOM, RIGHT_ANKLE_GEOM, ParallelAnkle
 from ics import ICSBus
 
 # ---------------------------------------------------------------------------
-# サーボ設定  ※ ID / 向き / オフセット / 可動範囲は実機に合わせて書き換える
-#   servo_deg = sign * motor_deg + offset
+# 系統 (右半身 / 左半身) ごとの COM ポート。`python legs.py scan` で確認して書き換える
 # ---------------------------------------------------------------------------
-#  名前              ID  向き  オフセット  最小   最大   [deg]
-SERVOS = [
-    ("waist_yaw",       0, +1,  0.0,      -30,   30),
-    ("L_hip_yaw",       1, +1,  0.0,      -30,   30),
-    ("L_hip_roll",      2, +1,  0.0,      -20,   20),
-    ("L_hip_pitch",     3, +1,  0.0,      -60,   90),
-    ("L_knee",          4, +1,  0.0,        0,  120),
-    ("L_ankle_out",     5, +1,  0.0,      -45,   45),   # 左足首 外側モータ
-    ("L_ankle_in",      6, +1,  0.0,      -45,   45),   # 左足首 内側モータ
-    ("R_hip_yaw",       7, +1,  0.0,      -30,   30),
-    ("R_hip_roll",      8, +1,  0.0,      -20,   20),
-    ("R_hip_pitch",     9, +1,  0.0,      -60,   90),
-    ("R_knee",         10, +1,  0.0,        0,  120),
-    ("R_ankle_out",    11, +1,  0.0,      -45,   45),   # 右足首 外側モータ
-    ("R_ankle_in",     12, +1,  0.0,      -45,   45),   # 右足首 内側モータ
+PORTS = {"R": "COM5", "L": "COM6"}
+
+# ---------------------------------------------------------------------------
+# サーボ設定  ※ 系統 / ID / 向き / オフセット / 可動範囲は実機に合わせて書き換える
+#   servo_deg = sign * motor_deg + offset
+#   系統: R = 右半身のポート, L = 左半身のポート。系統が違えば ID は重なってもよい
+# ---------------------------------------------------------------------------
+Servo = namedtuple("Servo", "name side sid sign offset lo hi")
+
+#  名前              系統  ID  向き  オフセット  最小   最大   [deg]
+_SERVO_TABLE = [
+    ("waist_yaw",       "R",  0, +1,  0.0,      -30,   30),   # 腰       Yaw   (上半身を左右にひねる)  ※系統は要確認
+    ("L_hip_yaw",       "L",  1, +1,  0.0,      -30,   30),   # 左股関節 Yaw   (脚を内股/外股にひねる)
+    ("L_hip_roll",      "L",  2, +1,  0.0,      -20,   20),   # 左股関節 Roll  (脚を横に開く/閉じる)
+    ("L_hip_pitch",     "L",  3, +1,  0.0,      -60,   90),   # 左股関節 Pitch (太ももを前後に振る)
+    ("L_knee",          "L",  4, +1,  0.0,        0,  120),   # 左膝     Pitch (膝を曲げ伸ばし)
+    ("L_ankle_out",     "L",  5, +1,  0.0,      -45,   45),   # 左足首   外側モータ (並列リンク: Pitch/Roll を内側と協調)
+    ("L_ankle_in",      "L",  6, +1,  0.0,      -45,   45),   # 左足首   内側モータ (並列リンク: Pitch/Roll を外側と協調)
+    ("R_hip_yaw",       "R",  7, +1,  0.0,      -30,   30),   # 右股関節 Yaw   (脚を内股/外股にひねる)
+    ("R_hip_roll",      "R",  8, +1,  0.0,      -20,   20),   # 右股関節 Roll  (脚を横に開く/閉じる)
+    ("R_hip_pitch",     "R",  9, +1,  0.0,      -60,   90),   # 右股関節 Pitch (太ももを前後に振る)
+    ("R_knee",          "R", 10, +1,  0.0,        0,  120),   # 右膝     Pitch (膝を曲げ伸ばし)
+    ("R_ankle_out",     "R", 11, +1,  0.0,      -45,   45),   # 右足首   外側モータ (並列リンク: Pitch/Roll を内側と協調)
+    ("R_ankle_in",      "R", 12, +1,  0.0,      -45,   45),   # 右足首   内側モータ (並列リンク: Pitch/Roll を外側と協調)
 ]
-SERVO_NAMES = [s[0] for s in SERVOS]
+SERVOS = [Servo(*row) for row in _SERVO_TABLE]
+SERVO_NAMES = [s.name for s in SERVOS]
+SERVO_BY_NAME = {s.name: s for s in SERVOS}
+
+
+def _check_table():
+    seen = {}
+    for s in SERVOS:
+        if s.side not in PORTS:
+            raise ValueError(f"{s.name}: 系統は {'/'.join(PORTS)} のどれか ({s.side!r} になっている)")
+        if (s.side, s.sid) in seen:
+            raise ValueError(f"{seen[s.side, s.sid]} と {s.name} が同じ系統 {s.side} の同じ ID {s.sid}")
+        seen[s.side, s.sid] = s.name
+
+
+_check_table()
 
 # 足首 (関節空間) の可動範囲 [deg]
 ANKLE_LIMITS = {"pitch": (-40, 30), "roll": (-20, 20)}
@@ -91,8 +133,8 @@ def pose_to_motors(pose):
     return motors
 
 
-def motors_to_pose(motors):
-    """モータ角 -> 関節角。読めなかったものは None"""
+def motors_to_pose(motors, quiet=False):
+    """モータ角 -> 関節角。読めなかったものは None (quiet=True なら順運動学の失敗を表示しない)"""
     pose = {n: motors.get(n) for n in JOINT_NAMES if n in SERVO_NAMES}
     for side, ank in ANKLES.items():
         a, b = motors.get(f"{side}_ankle_out"), motors.get(f"{side}_ankle_in")
@@ -101,59 +143,96 @@ def motors_to_pose(motors):
             try:
                 p, r = ank.fk(a, b)
             except ValueError as e:
-                print(f"  {side} 足首の順運動学失敗: {e}")
+                if not quiet:
+                    print(f"  {side} 足首の順運動学失敗: {e}")
         pose[f"{side}_ankle_pitch"], pose[f"{side}_ankle_roll"] = p, r
     return pose
 
 
 # ---------------------------------------------------------------------------
-# 送受信
+# 送受信  (buses = {"R": ICSBus, "L": ICSBus}。使わない側はキーごと無い)
 # ---------------------------------------------------------------------------
-def send_motors(bus, motors):
+def send_motors(buses, motors):
     """モータ角 {サーボ名: deg} を送信。返り値: 応答しなかったサーボ名のリスト
     前回の指令から MAX_SPEED を超える変化は切り詰める (目標が飛んでも急に動かない)"""
     global _limited
     missing = []
     now = time.perf_counter()
-    for name, sid, sign, offset, lo, hi in SERVOS:
-        if name not in motors:
+    for s in SERVOS:
+        if s.name not in motors:
             continue
-        if name not in _last:
-            raise RuntimeError(f"{name} の現在角度が不明なので動かしません (先に free_all で読む)")
-        target = clamp(motors[name], lo, hi)
-        prev, t = _last[name]
+        if s.name not in _last:
+            raise RuntimeError(f"{s.name} の現在角度が不明なので動かしません (先に free_all で読む)")
+        target = clamp(motors[s.name], s.lo, s.hi)
+        prev, t = _last[s.name]
         step = MAX_SPEED * min(now - t, 2.0 / RATE_HZ)  # 間が空いても 2 周期分まで
         if abs(target - prev) > step:
             target = prev + (step if target > prev else -step)
             _limited += 1
-        _last[name] = (target, now)
-        if bus.set_angle(sid, sign * target + offset) is None:
-            missing.append(name)
+        _last[s.name] = (target, now)
+        bus = buses.get(s.side)
+        if bus is None or bus.set_angle(s.sid, s.sign * target + s.offset) is None:
+            missing.append(s.name)
     return missing
 
 
-def send_pose(bus, pose):
-    return send_motors(bus, pose_to_motors(pose))
+def send_pose(buses, pose):
+    return send_motors(buses, pose_to_motors(pose))
 
 
-def free_servo(bus, name):
-    """1 個脱力して現在のモータ角を返す (応答なしは None)"""
-    _, sid, sign, offset, _, _ = SERVOS[SERVO_NAMES.index(name)]
-    deg = bus.free(sid)
-    if deg is None:
+def read_raw(buses, s):
+    """1 個脱力して、サーボが返す生の角度 [deg] (向き/オフセット適用前) を返す。応答なしは None"""
+    bus = buses.get(s.side)
+    return None if bus is None else bus.free(s.sid)
+
+
+def raw_to_motor(s, raw):
+    return None if raw is None else (raw - s.offset) * s.sign
+
+
+def read_all_raw(buses):
+    """全サーボを脱力して生の角度 {サーボ名: deg or None} を読む。
+    R と L は別のポートなので、系統ごとにスレッドを分けて同時に読む"""
+    groups = {}
+    for s in SERVOS:
+        groups.setdefault(s.side, []).append(s)
+
+    def read_group(group):
+        return {s.name: read_raw(buses, s) for s in group}
+
+    raw = {}
+    # with を抜けるときに全スレッドの終了を待つので、Ctrl+C で抜けても通信途中のポートは残らない
+    with ThreadPoolExecutor(len(groups)) as ex:
+        for part in ex.map(read_group, groups.values()):
+            raw.update(part)
+    return {n: raw[n] for n in SERVO_NAMES}
+
+
+def _remember(name, motor):
+    if motor is None:
         _last.pop(name, None)
-        return None
-    motor = (deg - offset) * sign
-    _last[name] = (motor, time.perf_counter())
+    else:
+        _last[name] = (motor, time.perf_counter())
+
+
+def free_servo(buses, name):
+    """1 個脱力して現在のモータ角を返す (応答なしは None)"""
+    s = SERVO_BY_NAME[name]
+    motor = raw_to_motor(s, read_raw(buses, s))
+    _remember(name, motor)
     return motor
 
 
-def free_all(bus):
+def free_all(buses):
     """全サーボ脱力してモータ角 {サーボ名: deg or None} を返す"""
-    return {name: free_servo(bus, name) for name in SERVO_NAMES}
+    raw = read_all_raw(buses)
+    motors = {s.name: raw_to_motor(s, raw[s.name]) for s in SERVOS}
+    for name, motor in motors.items():
+        _remember(name, motor)
+    return motors
 
 
-def move(bus, start, goal, duration, send=send_pose):
+def move(buses, start, goal, duration, send=send_pose):
     """start -> goal へ duration 秒かけて滑らかに補間しながら動かす
     send=send_pose なら関節空間、send=send_motors ならサーボ空間で補間"""
     global _limited
@@ -166,7 +245,7 @@ def move(bus, start, goal, duration, send=send_pose):
         s = min(1.0, (tf - t0) / duration) if duration > 0 else 1.0
         s = s * s * (3 - 2 * s)  # smoothstep (始めと終わりがゆっくり)
         target = {n: start[n] + (goal[n] - start[n]) * s for n in goal}
-        missing = send(bus, target)
+        missing = send(buses, target)
         if missing:
             print("  応答なし:", ", ".join(missing))
         frames += 1
@@ -182,8 +261,8 @@ def move(bus, start, goal, duration, send=send_pose):
 def _limited_done(goal, send):
     """速度リミッタで遅れていたモータが目標に追いついたか"""
     motors = pose_to_motors(goal) if send is send_pose else goal
-    for name, _, _, _, lo, hi in SERVOS:
-        if name in motors and abs(_last[name][0] - clamp(motors[name], lo, hi)) > 1e-6:
+    for s in SERVOS:
+        if s.name in motors and abs(_last[s.name][0] - clamp(motors[s.name], s.lo, s.hi)) > 1e-6:
             return False
     return True
 
@@ -197,46 +276,391 @@ def squat_pose(amp):
     return pose
 
 
+def table_row(s, offset, lo, hi):
+    """SERVOS 表にそのまま貼れる 1 行 (offset は表示用の文字列)"""
+    quoted = f'"{s.name}",'
+    return f'    ({quoted:<18} "{s.side}", {s.sid:2d}, {s.sign:+d},  {offset},  {lo:5}, {hi:5}),'
+
+
 # ---------------------------------------------------------------------------
-def cmd_scan(bus, args):
-    print("ID 0~31 をスキャン (見つかったサーボは脱力します)")
-    for sid in range(32):
-        deg = bus.free(sid)
-        if deg is not None:
-            print(f"  ID {sid:2d}: {deg:+7.1f} deg")
+# 可動域の記録 (record / report)
+#   CSV の各列は「サーボが返した生の角度」(向き/オフセット適用前)。
+#   なので後で SERVOS 表の向きやオフセットを直しても、report で計算し直せる。
+# ---------------------------------------------------------------------------
+ANKLE_JOINTS = [f"{side}_ankle_{axis}" for side in ANKLES for axis in ("pitch", "roll")]
+ROM_KEYS = SERVO_NAMES + ANKLE_JOINTS
+ROM_MARGIN = 3.0  # 提案する可動範囲は、測った端からこれだけ内側にする [deg]
+LOG_DIR = Path(__file__).resolve().parent / "logs"
 
 
-def cmd_calib(bus, args):
+class RomTracker:
+    """生の角度を 1 サンプルずつ受け取り、各関節の 現在値 / 最小 / 最大 を更新する。
+    サーボはモータ角 (今の表の向き/オフセットで換算)、足首は順運動学で pitch/roll も出す"""
+
+    def __init__(self):
+        self.n = 0
+        self.now = dict.fromkeys(ROM_KEYS)
+        self.lo, self.hi = {}, {}
+        self.lost = dict.fromkeys(ROM_KEYS, 0)  # 値が取れなかったサンプル数
+
+    def add(self, raw):
+        self.n += 1
+        vals = {s.name: raw_to_motor(s, raw[s.name]) for s in SERVOS}
+        pose = motors_to_pose(vals, quiet=True)
+        vals.update({k: pose[k] for k in ANKLE_JOINTS})
+        for k, v in vals.items():
+            self.now[k] = v
+            if v is None:
+                self.lost[k] += 1
+            else:
+                self.lo[k] = min(v, self.lo.get(k, v))
+                self.hi[k] = max(v, self.hi.get(k, v))
+
+    def width(self, k):
+        return self.hi[k] - self.lo[k] if k in self.lo else None
+
+
+def _f(v):
+    return "    ---" if v is None else f"{v:+7.1f}"
+
+
+def _live_lines(tr):
+    lines = ["  名前               現在    最小    最大      幅"]
+    for k in ROM_KEYS:
+        w = tr.width(k)
+        lines.append(f"  {k:<15} {_f(tr.now[k])} {_f(tr.lo.get(k))} {_f(tr.hi.get(k))} "
+                     f"{'    ---' if w is None else f'{w:7.1f}'}")
+    return lines
+
+
+def _inner(lo, hi):
+    """測った範囲を ROM_MARGIN だけ内側にした整数の範囲。狭すぎれば None"""
+    a, b = math.ceil(lo + ROM_MARGIN), math.floor(hi - ROM_MARGIN)
+    return (a, b) if a <= b else None
+
+
+def print_rom_report(tr, duration):
+    if tr.n == 0:
+        print("サンプルがありません")
+        return
+    print(f"\n=== 可動域  {tr.n} サンプル / {duration:.1f} 秒 "
+          f"(モータ角は今の SERVOS 表の向き/オフセットで換算) ===")
+    print("  名前               最小     最大       幅    今の表の範囲  取れず")
+    for k in ROM_KEYS:
+        if k in SERVO_BY_NAME:
+            s = SERVO_BY_NAME[k]
+            cur_lo, cur_hi = s.lo, s.hi
+        else:
+            cur_lo, cur_hi = ANKLE_LIMITS[k.rsplit("_", 1)[1]]
+        note = ""
+        if k not in tr.lo:
+            note = "データなし"
+        elif tr.width(k) < 5:
+            note = "ほとんど動いていない?"
+        elif cur_lo < tr.lo[k] or cur_hi > tr.hi[k]:
+            note = "!! 今の表が測った範囲より広い"
+        w = tr.width(k)
+        print(f"  {k:<15} {_f(tr.lo.get(k))}  {_f(tr.hi.get(k))}  {'    ---' if w is None else f'{w:7.1f}'}"
+              f"    {cur_lo:5} ~ {cur_hi:<5}  {tr.lost[k]:5d}   {note}")
+    print("  ※ 足首の pitch/roll は ankle_IK.py の寸法から順運動学で計算 (寸法が仮の値なら参考程度)")
+    print("  ※ 「!!」は各関節を端まで動かした前提。表の範囲が機構の限界を超えていると当たって止まる")
+
+    print(f"\nSERVOS 表用 (測った端から {ROM_MARGIN:g}deg 内側。系統/ID/向き/オフセットは今の表のまま):")
+    for s in SERVOS:
+        rng = _inner(tr.lo[s.name], tr.hi[s.name]) if s.name in tr.lo else None
+        if rng is None:
+            print(f"    # {s.name}: データなし or 範囲が狭すぎる -> 今の値のまま")
+            print(table_row(s, f"{s.offset:+.1f}", s.lo, s.hi))
+        else:
+            print(table_row(s, f"{s.offset:+.1f}", *rng))
+
+    limits = {}
+    for axis in ("pitch", "roll"):
+        keys = [f"{side}_ankle_{axis}" for side in ANKLES if f"{side}_ankle_{axis}" in tr.lo]
+        if keys:  # 左右で共通の値なので狭い方に合わせる
+            limits[axis] = _inner(max(tr.lo[k] for k in keys), min(tr.hi[k] for k in keys))
+    if limits and all(limits.get(a) for a in ("pitch", "roll")):
+        print(f"\nANKLE_LIMITS 用 (左右の狭い方, {ROM_MARGIN:g}deg 内側): "
+              f'ANKLE_LIMITS = {{"pitch": {limits["pitch"]}, "roll": {limits["roll"]}}}')
+        print("  ※ pitch と roll は連動するので、四角の範囲の隅までは届かないことがある")
+
+
+def cmd_record(buses, args):
+    """全軸脱力 -> 手で各関節を端から端まで動かす -> 生の角度を CSV に記録し、可動域をまとめる"""
+    path = Path(args.out) if args.out else LOG_DIR / time.strftime("rom_%Y%m%d_%H%M%S.csv")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    first = free_all(buses)
+    silent = [n for n, v in first.items() if v is None and SERVO_BY_NAME[n].side in buses]
+    if silent:
+        print("応答なし:", ", ".join(silent))
+        print("  (つながっていない側があると 1 周が遅くなる。その側は --port-r none / --port-l none で外せる)")
+    input("全軸脱力しました。Enter で記録開始。各関節を手でゆっくり端から端まで動かし、Ctrl+C で終了")
+    if os.name == "nt":
+        os.system("")  # Windows のコンソールで ANSI エスケープ (表の上書き表示) を有効にする
+
+    ports = "  ".join(f"{side}: {bus.ser.port}" for side, bus in buses.items())
+    tr = RomTracker()
+    period = 1.0 / RATE_HZ
+    shown = 0  # 前回表示した行数 (その分カーソルを戻して上書きする)
+    t0 = t_draw = time.perf_counter()
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["t"] + SERVO_NAMES)
+        try:
+            while True:
+                tf = time.perf_counter()
+                raw = read_all_raw(buses)
+                t = tf - t0
+                writer.writerow([f"{t:.3f}"] + ["" if raw[n] is None else f"{raw[n]:.2f}" for n in SERVO_NAMES])
+                tr.add(raw)
+                if tf - t_draw >= 0.1 or shown == 0:  # 表示は 10Hz まで (サンプリングはもっと速い)
+                    t_draw = tf
+                    hz = (tr.n - 1) / t if t > 0 else 0.0
+                    lines = [f"{ports}   {t:6.1f} s  {tr.n:6d} サンプル  {hz:5.1f} Hz   Ctrl+C で終了"]
+                    lines += _live_lines(tr)
+                    if shown:
+                        sys.stdout.write(f"\x1b[{shown}F")
+                    sys.stdout.write("".join(line + "\x1b[K\n" for line in lines))
+                    sys.stdout.flush()
+                    shown = len(lines)
+                time.sleep(max(0.0, period - (time.perf_counter() - tf)))
+        except KeyboardInterrupt:
+            pass
+    duration = time.perf_counter() - t0
+    print(f"\n{tr.n} サンプルを保存しました: {path}")
+    print_rom_report(tr, duration)
+
+
+def cmd_report(args):
+    """record で保存した CSV から可動域を計算し直す (サーボにはつながない)"""
+    tr = RomTracker()
+    duration = 0.0
+    with open(args.file, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        absent = [n for n in SERVO_NAMES if n not in (reader.fieldnames or [])]
+        if absent:
+            print("CSV に列がないサーボ (データなし扱い):", ", ".join(absent))
+        for row in reader:
+            tr.add({n: float(row[n]) if row.get(n) else None for n in SERVO_NAMES})
+            duration = float(row["t"])
+    print_rom_report(tr, duration)
+
+
+# ---------------------------------------------------------------------------
+# 足首の対応を測る (ankle_meas / ankle_fit)
+#   脱力した足首を手で傾け、スマホで測った足首角と、そのときのモータ角を組にして記録する。
+#   CSV の列: pitch, roll (スマホで測った値), {side}_ankle_out, {side}_ankle_in (サーボの生の角度)
+# ---------------------------------------------------------------------------
+def ankle_servos(side):
+    return SERVO_BY_NAME[f"{side}_ankle_out"], SERVO_BY_NAME[f"{side}_ankle_in"]
+
+
+def _read_ankle(buses, side, n=10):
+    """足首モータ 2 個の生の角度を n 回読んで平均。返り値 (out, in, 読んでいる間に動いた幅) or None"""
+    so, si = ankle_servos(side)
+    a, b = [], []
+    for _ in range(n):
+        ra, rb = read_raw(buses, so), read_raw(buses, si)
+        if ra is None or rb is None:
+            return None
+        a.append(ra)
+        b.append(rb)
+    return sum(a) / n, sum(b) / n, max(max(a) - min(a), max(b) - min(b))
+
+
+def _wait_key(show):
+    """キーを待つ。返り値 "" (Enter) / "u" / "q"
+    Windows では待っている間 show() の文字列 (今のモータ角) を表示し続ける"""
+    if os.name != "nt":
+        print(show())
+        while True:
+            key = input("  Enter: 記録 / u: 1 つ取り消し / q: 終了 > ").strip().lower()
+            if key in ("", "u", "q"):
+                return key
+    import msvcrt
+    while True:
+        sys.stdout.write("\r" + show() + "\x1b[K")
+        sys.stdout.flush()
+        while msvcrt.kbhit():
+            ch = msvcrt.getwch()
+            if ch == "\x03":
+                raise KeyboardInterrupt
+            if ch in "\r\n":
+                print()
+                return ""
+            if ch.lower() in ("u", "q"):
+                print()
+                return ch.lower()
+        time.sleep(0.05)
+
+
+def _ask_angles():
+    """スマホで測った pitch roll を入力させる。空 Enter なら None (この点は捨てる)"""
+    while True:
+        s = input("  スマホの pitch roll [deg] (例: 12.5 -3 / 空 Enter でこの点を捨てる): ").strip()
+        if not s:
+            return None
+        try:
+            p, r = (float(v) for v in s.replace(",", " ").split())
+            return p, r
+        except ValueError:
+            print("  数を 2 つ、空白で区切って入力してください")
+
+
+def save_ankle_csv(path, side, rows):
+    so, si = ankle_servos(side)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["pitch", "roll", so.name, si.name])
+        w.writerows([f"{v:.2f}" for v in row] for row in rows)
+
+
+def load_ankle_csv(path):
+    """返り値 (side, rows)。rows = [(pitch, roll, out の生の角度, in の生の角度), ...]"""
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        sides = [side for side in ANKLES if f"{side}_ankle_out" in (reader.fieldnames or [])]
+        if len(sides) != 1:
+            sys.exit(f"{path} は ankle_meas の CSV ではありません (列: {reader.fieldnames})")
+        so, si = ankle_servos(sides[0])
+        rows = [(float(r["pitch"]), float(r["roll"]), float(r[so.name]), float(r[si.name])) for r in reader]
+    return sides[0], rows
+
+
+def ankle_points(side, rows):
+    """CSV の行 -> ankle_fit 用の点 (out, in, pitch, roll)。モータ角は今の SERVOS 表の向き/オフセットで換算"""
+    so, si = ankle_servos(side)
+    return [(raw_to_motor(so, a), raw_to_motor(si, b), p, r) for p, r, a, b in rows]
+
+
+def cmd_ankle_meas(buses, args):
+    """足首を脱力 -> 手で傾けて Enter -> スマホの値を入力 を繰り返し、最後に式を当てはめる"""
+    side = args.side
+    if side not in buses:
+        sys.exit(f"{side} 側のポートを開いていないので測れません")
+    so, si = ankle_servos(side)
+    path = Path(args.out) if args.out else LOG_DIR / time.strftime(f"ankle_{side}_%Y%m%d_%H%M%S.csv")
+    rows = []
+    if path.exists():  # --out で前回のファイルを指定したら続きから
+        old_side, rows = load_ankle_csv(path)
+        if old_side != side:
+            sys.exit(f"{path} は {old_side} 足首の測定です (--side {side} と合わない)")
+        print(f"{path} の続きから測ります (今 {len(rows)} 点)")
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    cur = free_all(buses)
+    if cur[so.name] is None or cur[si.name] is None:
+        sys.exit(f"{side} 足首のモータが応答しません ({so.name}: {cur[so.name]}, {si.name}: {cur[si.name]})")
+    print(f"""{side} 足首のモータ角と足首角の対応を測ります (全軸脱力しています)
+  1. すねを鉛直にする (スマホで確認)。足が水平 (足首 0, 0) のときにスマホのアプリを 0 合わせしておくとよい
+  2. 足首を手で傾けて押さえたまま Enter -> そのときのモータ角を記録
+  3. 手を離してよいので、スマホの pitch と roll を入力 (つま先が上がる = pitch +, 足裏の左端が上がる = roll +)
+  4. pitch だけ / roll だけ / 両方 を混ぜて、端の近くまで 20 点くらい。毎回同じアプリ・同じ置き方で
+  u で 1 つ取り消し、q (か Ctrl+C) で終了 -> 式の当てはめ結果を表示""")
+    if os.name == "nt":
+        os.system("")  # ANSI エスケープを有効にする (表示の上書き用)
+
+    def show():
+        a, b = raw_to_motor(so, read_raw(buses, so)), raw_to_motor(si, read_raw(buses, si))
+        return f"  [{len(rows):2d} 点]  モータ out {_f(a)}  in {_f(b)}   Enter: 記録 / u: 取り消し / q: 終了"
+
+    try:
+        while True:
+            key = _wait_key(show)
+            if key == "q":
+                break
+            if key == "u":
+                if rows:
+                    p, r, *_ = rows.pop()
+                    save_ankle_csv(path, side, rows)
+                    print(f"  取り消しました (pitch {p:+.1f}, roll {r:+.1f})。残り {len(rows)} 点")
+                continue
+            cap = _read_ankle(buses, side)
+            if cap is None:
+                print("  モータが応答しませんでした。もう一度")
+                continue
+            a, b, moved = cap
+            print(f"  モータ out {raw_to_motor(so, a):+.1f}  in {raw_to_motor(si, b):+.1f} を読みました")
+            if moved > 1.0:
+                print(f"  ※ 読んでいる間に {moved:.1f}deg 動きました。押さえ直すなら空 Enter でこの点を捨てる")
+            ang = _ask_angles()
+            if ang is None:
+                print("  この点は捨てました")
+                continue
+            rows.append((*ang, a, b))
+            save_ankle_csv(path, side, rows)
+            print(f"  {len(rows)} 点目を記録。ここまでの範囲: pitch {min(r[0] for r in rows):+.1f}~"
+                  f"{max(r[0] for r in rows):+.1f}, roll {min(r[1] for r in rows):+.1f}~{max(r[1] for r in rows):+.1f}")
+    except KeyboardInterrupt:
+        print()
+    if rows:
+        print(f"\n{len(rows)} 点を保存しました: {path}")
+    ankle_fit.report(ankle_points(side, rows), f"{side} 足首")
+
+
+def cmd_ankle_fit(args):
+    """ankle_meas の CSV から式を当てはめ直す (サーボにはつながない)"""
+    side, rows = load_ankle_csv(args.file)
+    ankle_fit.report(ankle_points(side, rows), f"{side} 足首 ({args.file})")
+
+
+# ---------------------------------------------------------------------------
+def cmd_scan(buses, args):
+    """各ポートで ID 0~31 を探し、SERVOS 表 (系統と ID) と合っているか確認する"""
+    where = {(s.side, s.sid): s.name for s in SERVOS}
+    found = set()
+    for side in PORTS:
+        if side not in buses:
+            print(f"[{side}] ポート指定なし -> スキップ")
+            continue
+        bus = buses[side]
+        print(f"[{side}] {bus.ser.port}: ID 0~31 をスキャン (見つかったサーボは脱力します)")
+        for sid in range(32):
+            deg = bus.free(sid)
+            if deg is None:
+                continue
+            found.add((side, sid))
+            name = where.get((side, sid))
+            if name is None:
+                others = [f"{n} ({sd} 系統)" for (sd, i), n in where.items() if i == sid]
+                name = "!! 表では " + ", ".join(others) if others else "!! 表にない ID"
+            print(f"  ID {sid:2d}: {deg:+7.1f} deg  {name}")
+    missing = [f"{s.name} ({s.side} ID {s.sid})" for s in SERVOS
+               if s.side in buses and (s.side, s.sid) not in found]
+    if missing:
+        print("見つからなかった:", ", ".join(missing))
+
+
+def cmd_calib(buses, args):
     """全脱力 -> 手で 0 姿勢(直立・足首水平)にする -> 各サーボの角度 = offset として表示"""
-    for name in SERVO_NAMES:
-        free_servo(bus, name)
+    free_all(buses)
     input("全軸脱力しました。手で直立姿勢 (全関節 0deg, 足首水平) にして Enter")
     print("この値を SERVOS の「オフセット」欄にコピーしてください:")
-    for name, sid, sign, _, lo, hi in SERVOS:
-        deg = bus.free(sid)
-        val = "応答なし" if deg is None else f"{deg:+6.1f}"
-        quoted = f'"{name}",'
-        print(f"    ({quoted:<18} {sid:2d}, {sign:+d},  {val},  {lo:5}, {hi:5}),")
+    for s in SERVOS:
+        deg = read_raw(buses, s)
+        print(table_row(s, "応答なし" if deg is None else f"{deg:+6.1f}", s.lo, s.hi))
 
 
-def cmd_check(bus, args):
+def cmd_check(buses, args):
     """サーボ空間で 1 個ずつ動かす (足首もモータ単体で)"""
-    cur = free_all(bus)
-    for name, sid, *_ in SERVOS:
-        if cur[name] is None:
-            print(f"{name} (ID {sid}): 応答なし -> スキップ")
+    cur = free_all(buses)
+    for s in SERVOS:
+        if args.id is not None and s.sid not in args.id:
             continue
-        input(f"{name} (ID {sid}) を + 方向に 10deg 動かします。Enter で実行")
-        here, there = {name: cur[name]}, {name: cur[name] + 10}
-        move(bus, here, there, 1.0, send=send_motors)
+        if cur[s.name] is None:
+            print(f"{s.name} ({s.side} ID {s.sid}): 応答なし -> スキップ")
+            continue
+        input(f"{s.name} ({s.side} ID {s.sid}) を + 方向に 10deg 動かします。Enter で実行")
+        here, there = {s.name: cur[s.name]}, {s.name: cur[s.name] + 10}
+        move(buses, here, there, 1.0, send=send_motors)
         time.sleep(0.5)
-        move(bus, there, here, 1.0, send=send_motors)
-        free_servo(bus, name)
+        move(buses, there, here, 1.0, send=send_motors)
+        free_servo(buses, s.name)
 
 
-def cmd_ankle(bus, args):
+def cmd_ankle(buses, args):
     """足首だけ関節空間で動かす (逆運動学と寸法・向きの確認用)"""
-    pose = motors_to_pose(free_all(bus))
+    pose = motors_to_pose(free_all(buses))
     for side in ANKLES:
         P, R = f"{side}_ankle_pitch", f"{side}_ankle_roll"
         if pose[P] is None:
@@ -250,48 +674,90 @@ def cmd_ankle(bus, args):
             nxt = {P: p, R: r}
             print(f"  -> pitch {p:+.0f}, roll {r:+.0f}  (モータ {ANKLES[side].ik(p, r)[0]:+.1f}, "
                   f"{ANKLES[side].ik(p, r)[1]:+.1f})")
-            move(bus, cur, nxt, 1.0)
+            move(buses, cur, nxt, 1.0)
             cur = nxt
         for s in (f"{side}_ankle_out", f"{side}_ankle_in"):
-            free_servo(bus, s)
+            free_servo(buses, s)
 
 
-def cmd_squat(bus, args):
-    cur = motors_to_pose(free_all(bus))
+def cmd_squat(buses, args):
+    cur = motors_to_pose(free_all(buses))
     missing = [n for n, v in cur.items() if v is None]
     if missing:
         print("読めない関節があるので中止:", ", ".join(missing))
         return
     print("ホーム姿勢へ (3秒)")
-    move(bus, cur, HOME, 3.0)
+    move(buses, cur, HOME, 3.0)
     down = squat_pose(args.amp)
     for i in range(args.repeat):
         print(f"屈伸 {i + 1}/{args.repeat}")
-        move(bus, HOME, down, 1.5)
-        move(bus, down, HOME, 1.5)
+        move(buses, HOME, down, 1.5)
+        move(buses, down, HOME, 1.5)
+
+
+def open_buses(p, args):
+    """R / L のポートを開く。none の側は開かない"""
+    ports = {"R": args.port_r, "L": args.port_l}
+    use = {side: port for side, port in ports.items() if port.lower() != "none"}
+    if not use:
+        p.error("--port-r と --port-l が両方 none です")
+    if len({port.upper() for port in use.values()}) < len(use):
+        p.error(f"R と L に同じポートが指定されています: {ports}")
+    buses = {}
+    for side, port in use.items():
+        try:
+            buses[side] = ICSBus(port, args.baud)
+        except serial.SerialException as e:
+            for bus in buses.values():
+                bus.close()
+            found = "\n".join(f"  {c.device}: {c.description}  (S/N {c.serial_number})"
+                              for c in list_ports.comports())
+            sys.exit(f"{side} 側のポート {port} を開けません: {e}\n見つかったポート:\n{found or '  なし'}")
+    return buses
 
 
 def main():
+    commands = {"scan": cmd_scan, "calib": cmd_calib, "check": cmd_check, "ankle": cmd_ankle,
+                "squat": cmd_squat, "record": cmd_record, "ankle_meas": cmd_ankle_meas}
+    offline = {"report": cmd_report, "ankle_fit": cmd_ankle_fit}  # サーボにつながないコマンド
     p = argparse.ArgumentParser()
-    p.add_argument("command", choices=["scan", "calib", "check", "ankle", "squat"])
-    p.add_argument("--port", default="COM5")
+    p.add_argument("command", choices=list(commands) + list(offline))
+    p.add_argument("file", nargs="?", help="report / ankle_fit で読む CSV")
+    p.add_argument("--port-r", default=PORTS["R"], help=f"右半身の COM ポート (既定 {PORTS['R']}, none で使わない)")
+    p.add_argument("--port-l", default=PORTS["L"], help=f"左半身の COM ポート (既定 {PORTS['L']}, none で使わない)")
     p.add_argument("--baud", type=int, default=1250000)
     p.add_argument("--amp", type=float, default=15.0, help="屈伸/足首テストの角度 [deg]")
     p.add_argument("--repeat", type=int, default=3)
     p.add_argument("--keep", action="store_true", help="終了時に脱力しない")
+    p.add_argument("--id", type=int, nargs="+", help="check で動かすサーボ ID (省略時は全部)")
+    p.add_argument("--out", help="record / ankle_meas の保存先 CSV (省略時は logs/ に日時の名前で。"
+                                 "ankle_meas で既存のファイルを指定すると続きから)")
+    p.add_argument("--side", choices=list(ANKLES), help="ankle_meas で測る足首")
     args = p.parse_args()
+    if args.id is not None:
+        unknown = set(args.id) - {s.sid for s in SERVOS}
+        if unknown:
+            p.error(f"SERVOS 表にない ID: {sorted(unknown)}")
+    if (args.command in offline) != (args.file is not None):
+        p.error(f"CSV ファイルの指定は {' / '.join(offline)} のときだけ (そのときは必須)")
+    if args.command == "ankle_meas" and args.side is None:
+        p.error("ankle_meas には --side L か --side R を指定してください")
 
-    commands = {"scan": cmd_scan, "calib": cmd_calib, "check": cmd_check, "ankle": cmd_ankle, "squat": cmd_squat}
-    bus = ICSBus(args.port, args.baud)
+    if args.command in offline:
+        offline[args.command](args)
+        return
+
+    buses = open_buses(p, args)
     try:
-        commands[args.command](bus, args)
+        commands[args.command](buses, args)
     except KeyboardInterrupt:
         print("\n中断")
     finally:
         if not args.keep:
-            free_all(bus)
+            free_all(buses)
             print("全軸脱力しました")
-        bus.close()
+        for bus in buses.values():
+            bus.close()
 
 
 if __name__ == "__main__":

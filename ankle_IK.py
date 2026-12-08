@@ -93,6 +93,9 @@ class ParallelAnkle:
             f = self.ik_rad(*x)
             e = (f[0] - target[0], f[1] - target[1])
             if max(abs(e[0]), abs(e[1])) < tol:
+                # ニュートン法は 1 周ずれた解などにも収束しうる。実機では取りえない角度は失敗扱い
+                if max(abs(x[0]), abs(x[1])) > math.pi / 2:
+                    raise ValueError("順運動学が ±90deg を超える解に収束 (寸法かモータ角がおかしい)")
                 return math.degrees(x[0]), math.degrees(x[1])
             fp = self.ik_rad(x[0] + h, x[1])
             fr = self.ik_rad(x[0], x[1] + h)
