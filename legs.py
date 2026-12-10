@@ -6,6 +6,7 @@
   python legs.py check           サーボを 1 個ずつ +10deg 動かして ID と向きを確認 (--id 4 で ID 4 だけ)
   python legs.py ankle_IK           足首だけ: ピッチ/ロールを逆運動学で動かして確認
   python legs.py squat           ホーム姿勢 -> 屈伸 -> ホーム -> 脱力 <-ひとまずいらないのでコメントアウト
+  python legs.py pose            HOME (股 5 / 膝 10 / 足首 5deg) と ZERO (全関節 0deg) を h / z で切り替える
   python legs.py record          全軸脱力してすぐ記録開始 -> 手で動かした関節角を CSV に記録し、可動域を表示 (Ctrl+C で終了)
   python legs.py report FILE     記録した CSV から可動域を計算し直す (サーボ不要。向き/オフセットを直した後に)
   python legs.py ankle_meas --side L   足首を脱力 -> 手で傾けてスマホで測った角度とモータ角を組で記録 -> 式を当てはめる
@@ -59,25 +60,27 @@ PORTS = {"R": "COM7", "L": "COM5"}  # R = FTDI S/N D30GO95W, L = D30GO95G (右�
 # ---------------------------------------------------------------------------
 Servo = namedtuple("Servo", "name side sid sign offset lo hi")
 
-#  最小/最大は logs/rom_20261210_181810.csv の実測 (端から 3deg 内側) から。オフセット 0 のときの値なので、
-#  calib でオフセットを変えたら `python legs.py report そのCSV` で出し直すこと (腰は上半身なしで未測定)
+#  オフセット: logs/rom_20261210_185249.csv の HOME 姿勢 (股 5 / 膝 10 / 足首 5deg) から、0deg = まっすぐになるように決めた。
+#             足首モータだけは HOME 姿勢 = モータ角 0 (足首角との関係は ankle_IK.py で決める)
+#  最小/最大: logs/rom_20261210_181810.csv の実測 (端から 3deg 内側) を、オフセットに合わせてずらした値。
+#             report で出し直すと手で決めた値 (hip_roll の衝突よけなど) が消えるので注意 (腰は上半身なしで未測定)
 #  向き: pitch 系と足首は logs/rom_20261210_183247.csv (しゃがむ向き = +)、
 #        hip_roll / hip_yaw は logs/rom_20261210_183856.csv で決定。腰は上半身なしで未確認
-#  名前              系統  ID  向き  オフセット  最小   最大   [deg]
+#  名前              系統  ID  向き オフセット   最小   最大   [deg]
 _SERVO_TABLE = [
-    ("waist_yaw",       "L",  0, +1,  0.0,      -30,   30),   # 腰       Yaw   (上半身を左右にひねる)  左の基板につながっている
-    ("L_hip_yaw",       "L",  1, +1,  0.0,      -92,   83),   # 左股関節 Yaw   (脚を内股/外股にひねる)
-    ("L_hip_roll",      "L",  2, +1,  0.0,      -40,    3),   # 左股関節 Roll  (脚を横に開く/閉じる)  最大 3 は脚どうしの衝突よけ (機構的には +10 くらいまで動く)
-    ("L_hip_pitch",     "L",  3, +1,  0.0,      -80,   99),   # 左股関節 Pitch (太ももを前後に振る)
-    ("L_knee",          "L",  4, +1,  0.0,      -18,  135),   # 左膝     Pitch (膝を曲げ伸ばし)
-    ("L_ankle_out",     "L",  5, -1,  0.0,      -87,   97),   # 左足首   外側モータ (並列リンク: Pitch/Roll を内側と協調)
-    ("L_ankle_in",      "L",  6, +1,  0.0,     -109,   98),   # 左足首   内側モータ (並列リンク: Pitch/Roll を外側と協調)
-    ("R_hip_yaw",       "R",  7, +1,  0.0,      -89,   91),   # 右股関節 Yaw   (脚を内股/外股にひねる)
-    ("R_hip_roll",      "R",  8, +1,  0.0,       -1,   41),   # 右股関節 Roll  (脚を横に開く/閉じる)  最大は左に合わせて 44deg を端とした (測定では 66 まで動く)
-    ("R_hip_pitch",     "R",  9, -1,  0.0,      -87,   98),   # 右股関節 Pitch (太ももを前後に振る)
-    ("R_knee",          "R", 10, -1,  0.0,      -22,  135),   # 右膝     Pitch (膝を曲げ伸ばし)
-    ("R_ankle_out",     "R", 11, +1,  0.0,      -99,  111),   # 右足首   外側モータ (並列リンク: Pitch/Roll を内側と協調)
-    ("R_ankle_in",      "R", 12, -1,  0.0,      -98,   82),   # 右足首   内側モータ (並列リンク: Pitch/Roll を外側と協調)
+    ("waist_yaw",       "L",  0, +1,  +0.0,      -30,   30),   # 腰       Yaw   (上半身を左右にひねる)  左の基板につながっている
+    ("L_hip_yaw",       "L",  1, +1,  -1.3,      -90,   84),   # 左股関節 Yaw   (脚を内股/外股にひねる)
+    ("L_hip_roll",      "L",  2, +1,  +1.1,      -41,    1),   # 左股関節 Roll  (脚を横に開く/閉じる)  最大 1 (オフセット前の 3) は脚どうしの衝突よけ (機構的には +9 くらいまで動く)
+    ("L_hip_pitch",     "L",  3, +1,  +0.1,      -80,   98),   # 左股関節 Pitch (太ももを前後に振る)
+    ("L_knee",          "L",  4, +1,  +8.6,      -26,  126),   # 左膝     Pitch (膝を曲げ伸ばし)
+    ("L_ankle_out",     "L",  5, -1,  -3.9,      -90,   93),   # 左足首   外側モータ (並列リンク: Pitch/Roll を内側と協調)
+    ("L_ankle_in",      "L",  6, +1,  +3.8,     -112,   94),   # 左足首   内側モータ (並列リンク: Pitch/Roll を外側と協調)
+    ("R_hip_yaw",       "R",  7, +1,  +3.8,      -92,   87),   # 右股関節 Yaw   (脚を内股/外股にひねる)
+    ("R_hip_roll",      "R",  8, +1,  +0.8,       -1,   40),   # 右股関節 Roll  (脚を横に開く/閉じる)  最大は左に合わせて 44deg を端とした (測定では 66 まで動く)
+    ("R_hip_pitch",     "R",  9, -1,  -4.2,      -91,   93),   # 右股関節 Pitch (太ももを前後に振る)
+    ("R_knee",          "R", 10, -1,  +5.3,      -16,  140),   # 右膝     Pitch (膝を曲げ伸ばし)
+    ("R_ankle_out",     "R", 11, +1,  -5.8,      -93,  116),   # 右足首   外側モータ (並列リンク: Pitch/Roll を内側と協調)
+    ("R_ankle_in",      "R", 12, -1,  -6.3,     -104,   75),   # 右足首   内側モータ (並列リンク: Pitch/Roll を外側と協調)
 ]
 SERVOS = [Servo(*row) for row in _SERVO_TABLE]
 SERVO_NAMES = [s.name for s in SERVOS]
@@ -105,7 +108,13 @@ JOINT_NAMES = [n for n in SERVO_NAMES if "_ankle_" not in n]
 for side in ANKLES:
     JOINT_NAMES += [f"{side}_ankle_pitch", f"{side}_ankle_roll"]
 
-HOME = {name: 0.0 for name in JOINT_NAMES}  # 直立姿勢 (全関節 0deg)
+ZERO = {name: 0.0 for name in JOINT_NAMES}  # 全関節 0deg (脚がまっすぐ)
+# 初期姿勢: 少しかがんだ姿勢。SERVOS 表のオフセットはこの姿勢を基準に取った (logs/rom_20261210_185249.csv)
+HOME = dict(ZERO)
+for side in ANKLES:
+    HOME[f"{side}_hip_pitch"], HOME[f"{side}_knee"], HOME[f"{side}_ankle_pitch"] = 5.0, 10.0, 5.0
+POSES = {"home": HOME, "zero": ZERO}
+NOT_MOVED = {"waist_yaw"}  # pose で動かさないサーボ (腰は上半身がないので。上半身を付けたら外す)
 
 RATE_HZ = 50  # 指令周期の目標
 MAX_SPEED = 90.0  # モータ角の速度上限 [deg/s] (安全装置。慣れたら上げる)
@@ -645,10 +654,17 @@ def cmd_calib(buses, args):
     """全脱力 -> 手で 0 姿勢(直立・足首水平)にする -> 各サーボの角度 = offset として表示"""
     free_all(buses)
     input("全軸脱力しました。手で直立姿勢 (全関節 0deg, 足首水平) にして Enter")
-    print("この値を SERVOS の「オフセット」欄にコピーしてください:")
+    print("SERVOS 表に貼る行 (最小/最大は、今と同じ実際の角度を指すようにオフセットの分ずらしてある):")
     for s in SERVOS:
         deg = read_raw(buses, s)
-        print(table_row(s, "応答なし" if deg is None else f"{deg:+6.1f}", s.lo, s.hi))
+        if deg is None:
+            print(table_row(s, "応答なし", s.lo, s.hi))
+            continue
+        off = round(deg, 1)
+        # モータ角 = (生の角度 - オフセット) * 向き なので、オフセットを変えると 0 の位置がずれる。
+        # 最小/最大も同じだけずらす (整数に丸めるときは内側へ)
+        d = -(off - s.offset) * s.sign
+        print(table_row(s, f"{off:+6.1f}", math.ceil(s.lo + d - 1e-9), math.floor(s.hi + d + 1e-9)))
 
 
 def cmd_check(buses, args):
@@ -690,6 +706,50 @@ def cmd_ankle(buses, args):
             free_servo(buses, s)
 
 
+def pose_targets(pose):
+    """姿勢 (関節角) -> pose で動かすサーボのモータ角。
+    足首は ankle_IK.py が実機に合うまで、オフセットを取った HOME 姿勢のモータ角 0 に固定する
+    (今の ankle_IK.py の寸法は仮の値で、足首角 -> モータ角 の変換が実機と合わないため)"""
+    motors = {s.name: pose[s.name] for s in SERVOS if s.name in pose and s.name not in NOT_MOVED}
+    for side in ANKLES:
+        motors[f"{side}_ankle_out"] = motors[f"{side}_ankle_in"] = 0.0
+    return motors
+
+
+def cmd_pose(buses, args):
+    """HOME (少しかがんだ初期姿勢) と ZERO (全関節 0deg) をキー入力で切り替える。姿勢はトルクで保持する"""
+    names = list(pose_targets(HOME))
+    free_all(buses)
+    cur = None  # None = 脱力中 (次に動かすときに今の角度を読む)
+    print("全軸脱力しました。ロボットは吊るすか台に載せておくこと")
+    print("※ 足首は ankle_IK.py ができるまで、どちらの姿勢でも HOME の角度のまま")
+    while True:
+        key = input("  h: HOME (股 5 / 膝 10 / 足首 5deg)  z: ZERO (全関節 0deg)  f: 脱力  q: 終了 > ").strip().lower()
+        if key == "q":
+            break
+        if key == "f":
+            free_all(buses)
+            cur = None
+            print("  脱力しました")
+            continue
+        if key not in ("h", "z"):
+            print("  h / z / f / q のどれかを入力してください")
+            continue
+        duration = 2.0
+        if cur is None:  # 脱力中からは、今の角度を読んでから少しゆっくり動かす
+            now = free_all(buses)
+            missing = [n for n in names if now[n] is None]
+            if missing:
+                print("  応答しないサーボがあるので動かしません:", ", ".join(missing))
+                continue
+            cur, duration = {n: now[n] for n in names}, 3.0
+        name = "home" if key == "h" else "zero"
+        goal = pose_targets(POSES[name])
+        print(f"  {name.upper()} へ ({duration:g} 秒)")
+        move(buses, cur, goal, duration, send=send_motors)
+        cur = goal
+
+
 def cmd_squat(buses, args):
     cur = motors_to_pose(free_all(buses))
     missing = [n for n, v in cur.items() if v is None]
@@ -728,7 +788,7 @@ def open_buses(p, args):
 
 def main():
     commands = {"scan": cmd_scan, "calib": cmd_calib, "check": cmd_check, "ankle": cmd_ankle,
-                "squat": cmd_squat, "record": cmd_record, "ankle_meas": cmd_ankle_meas}
+                "squat": cmd_squat, "record": cmd_record, "ankle_meas": cmd_ankle_meas, "pose": cmd_pose}
     offline = {"report": cmd_report, "ankle_fit": cmd_ankle_fit}  # サーボにつながないコマンド
     p = argparse.ArgumentParser()
     p.add_argument("command", choices=list(commands) + list(offline))
