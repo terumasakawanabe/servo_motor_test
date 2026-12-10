@@ -6,7 +6,7 @@
   python legs.py check           サーボを 1 個ずつ +10deg 動かして ID と向きを確認 (--id 4 で ID 4 だけ)
   python legs.py ankle_IK           足首だけ: ピッチ/ロールを逆運動学で動かして確認
   python legs.py squat           ホーム姿勢 -> 屈伸 -> ホーム -> 脱力 <-ひとまずいらないのでコメントアウト
-  python legs.py record          全軸脱力 -> 手で動かした関節角を CSV に記録し、可動域を表示 (Ctrl+C で終了)
+  python legs.py record          全軸脱力してすぐ記録開始 -> 手で動かした関節角を CSV に記録し、可動域を表示 (Ctrl+C で終了)
   python legs.py report FILE     記録した CSV から可動域を計算し直す (サーボ不要。向き/オフセットを直した後に)
   python legs.py ankle_meas --side L   足首を脱力 -> 手で傾けてスマホで測った角度とモータ角を組で記録 -> 式を当てはめる
   python legs.py ankle_fit FILE  ankle_meas の CSV から式を当てはめ直す (サーボ不要)
@@ -45,7 +45,7 @@ from serial.tools import list_ports
 
 import ankle_fit
 from ankle_IK import LEFT_ANKLE_GEOM, RIGHT_ANKLE_GEOM, ParallelAnkle
-from ics import ICSBus
+from ics import POS_MAX, ICSBus, pos_to_deg
 
 # ---------------------------------------------------------------------------
 # 系統 (右半身 / 左半身) ごとの COM ポート。`python legs.py scan` で確認して書き換える
@@ -59,21 +59,23 @@ PORTS = {"R": "COM7", "L": "COM5"}  # R = FTDI S/N D30GO95W, L = D30GO95G (右�
 # ---------------------------------------------------------------------------
 Servo = namedtuple("Servo", "name side sid sign offset lo hi")
 
+#  最小/最大は logs/rom_20261210_181810.csv の実測 (端から 3deg 内側) から。オフセット 0 / 向き +1 のときの値なので、
+#  calib / check でオフセットや向きを変えたら `python legs.py report そのCSV` で出し直すこと (腰は上半身なしで未測定)
 #  名前              系統  ID  向き  オフセット  最小   最大   [deg]
 _SERVO_TABLE = [
     ("waist_yaw",       "L",  0, +1,  0.0,      -30,   30),   # 腰       Yaw   (上半身を左右にひねる)  左の基板につながっている
-    ("L_hip_yaw",       "L",  1, +1,  0.0,      -30,   30),   # 左股関節 Yaw   (脚を内股/外股にひねる)
-    ("L_hip_roll",      "L",  2, +1,  0.0,      -20,   20),   # 左股関節 Roll  (脚を横に開く/閉じる)
-    ("L_hip_pitch",     "L",  3, +1,  0.0,      -60,   90),   # 左股関節 Pitch (太ももを前後に振る)
-    ("L_knee",          "L",  4, +1,  0.0,        0,  120),   # 左膝     Pitch (膝を曲げ伸ばし)
-    ("L_ankle_out",     "L",  5, +1,  0.0,      -45,   45),   # 左足首   外側モータ (並列リンク: Pitch/Roll を内側と協調)
-    ("L_ankle_in",      "L",  6, +1,  0.0,      -45,   45),   # 左足首   内側モータ (並列リンク: Pitch/Roll を外側と協調)
-    ("R_hip_yaw",       "R",  7, +1,  0.0,      -30,   30),   # 右股関節 Yaw   (脚を内股/外股にひねる)
-    ("R_hip_roll",      "R",  8, +1,  0.0,      -20,   20),   # 右股関節 Roll  (脚を横に開く/閉じる)
-    ("R_hip_pitch",     "R",  9, +1,  0.0,      -60,   90),   # 右股関節 Pitch (太ももを前後に振る)
-    ("R_knee",          "R", 10, +1,  0.0,        0,  120),   # 右膝     Pitch (膝を曲げ伸ばし)
-    ("R_ankle_out",     "R", 11, +1,  0.0,      -45,   45),   # 右足首   外側モータ (並列リンク: Pitch/Roll を内側と協調)
-    ("R_ankle_in",      "R", 12, +1,  0.0,      -45,   45),   # 右足首   内側モータ (並列リンク: Pitch/Roll を外側と協調)
+    ("L_hip_yaw",       "L",  1, +1,  0.0,      -92,   83),   # 左股関節 Yaw   (脚を内股/外股にひねる)
+    ("L_hip_roll",      "L",  2, +1,  0.0,      -40,    3),   # 左股関節 Roll  (脚を横に開く/閉じる)
+    ("L_hip_pitch",     "L",  3, +1,  0.0,      -80,   99),   # 左股関節 Pitch (太ももを前後に振る)
+    ("L_knee",          "L",  4, +1,  0.0,      -18,  135),   # 左膝     Pitch (膝を曲げ伸ばし)
+    ("L_ankle_out",     "L",  5, +1,  0.0,      -97,   87),   # 左足首   外側モータ (並列リンク: Pitch/Roll を内側と協調)
+    ("L_ankle_in",      "L",  6, +1,  0.0,     -109,   98),   # 左足首   内側モータ (並列リンク: Pitch/Roll を外側と協調)
+    ("R_hip_yaw",       "R",  7, +1,  0.0,      -89,   91),   # 右股関節 Yaw   (脚を内股/外股にひねる)
+    ("R_hip_roll",      "R",  8, +1,  0.0,       -1,   41),   # 右股関節 Roll  (脚を横に開く/閉じる)  最大は左に合わせて 44deg を端とした (測定では 66 まで動く)
+    ("R_hip_pitch",     "R",  9, +1,  0.0,      -98,   87),   # 右股関節 Pitch (太ももを前後に振る)
+    ("R_knee",          "R", 10, +1,  0.0,     -135,   22),   # 右膝     Pitch (膝を曲げ伸ばし)
+    ("R_ankle_out",     "R", 11, +1,  0.0,      -99,  111),   # 右足首   外側モータ (並列リンク: Pitch/Roll を内側と協調)
+    ("R_ankle_in",      "R", 12, +1,  0.0,      -82,   98),   # 右足首   内側モータ (並列リンク: Pitch/Roll を外側と協調)
 ]
 SERVOS = [Servo(*row) for row in _SERVO_TABLE]
 SERVO_NAMES = [s.name for s in SERVOS]
@@ -372,7 +374,12 @@ def print_rom_report(tr, duration):
             print(f"    # {s.name}: データなし or 範囲が狭すぎる -> 今の値のまま")
             print(table_row(s, f"{s.offset:+.1f}", s.lo, s.hi))
         else:
-            print(table_row(s, f"{s.offset:+.1f}", *rng))
+            # 脱力中は手で ±135deg の外まで回せても、指令はそこまでしか出せない (ics.py が切り詰める)
+            lim = pos_to_deg(POS_MAX)
+            a, b = sorted(((-lim - s.offset) * s.sign, (lim - s.offset) * s.sign))
+            lo, hi = max(rng[0], math.ceil(a)), min(rng[1], math.floor(b))
+            note = f"   # サーボの指令範囲 ±{lim:g}deg で頭打ち (測った範囲 {rng[0]}~{rng[1]})" if (lo, hi) != rng else ""
+            print(table_row(s, f"{s.offset:+.1f}", lo, hi) + note)
 
     limits = {}
     for axis in ("pitch", "roll"):
@@ -394,7 +401,8 @@ def cmd_record(buses, args):
     if silent:
         print("応答なし:", ", ".join(silent))
         print("  (つながっていない側があると 1 周が遅くなる。その側は --port-r none / --port-l none で外せる)")
-    input("全軸脱力しました。Enter で記録開始。各関節を手でゆっくり端から端まで動かし、Ctrl+C で終了")
+    print(f"全軸脱力して記録を始めました ({path.name})。"
+          "各関節を手でゆっくり端から端まで動かし、終わったら Ctrl+C で保存して終了")
     if os.name == "nt":
         os.system("")  # Windows のコンソールで ANSI エスケープ (表の上書き表示) を有効にする
 
