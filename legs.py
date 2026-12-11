@@ -6,7 +6,7 @@
   python legs.py check           サーボを 1 個ずつ +10deg 動かして ID と向きを確認 (--id 4 で ID 4 だけ)
   python legs.py ankle_IK           足首だけ: ピッチ/ロールを逆運動学で動かして確認
   python legs.py squat           ホーム姿勢 -> 屈伸 -> ホーム -> 脱力 <-ひとまずいらないのでコメントアウト
-  python legs.py pose            HOME (股 5 / 膝 10 / 足首 5deg) と ZERO (全関節 0deg) を h / z で切り替える
+  python legs.py pose            HOME (股 5 / 膝 10 / 足首 5deg) と ZERO (脚まっすぐ) を h / z で切り替える
   python legs.py record          全軸脱力してすぐ記録開始 -> 手で動かした関節角を CSV に記録し、可動域を表示 (Ctrl+C で終了)
   python legs.py report FILE     記録した CSV から可動域を計算し直す (サーボ不要。向き/オフセットを直した後に)
   python legs.py ankle_meas --side L   足首を脱力 -> 手で傾けてスマホで測った角度とモータ角を組で記録 -> 式を当てはめる
@@ -61,7 +61,10 @@ PORTS = {"R": "COM7", "L": "COM5"}  # R = FTDI S/N D30GO95W, L = D30GO95G (右�
 Servo = namedtuple("Servo", "name side sid sign offset lo hi")
 
 #  オフセット: logs/rom_20261210_185249.csv の HOME 姿勢 (股 5 / 膝 10 / 足首 5deg) から、0deg = まっすぐになるように決めた。
-#             足首モータだけは HOME 姿勢 = モータ角 0 (足首角との関係は ankle_IK.py で決める)
+#             足首モータだけは HOME 姿勢 = モータ角 0 とした (足首角との関係は ankle_IK.py で決める)
+#             そのあと実機を見て L_hip_pitch (前に 3deg)、L_hip_roll (外に 3deg)、R_hip_roll (外に 2deg)、
+#             L_knee (伸ばす向きに 3deg)、両 hip_yaw (上から見て時計回りに 2deg)、
+#             足首モータ 4 個 (つま先を伸ばす向きにモータ角で 左 10deg / 右 9deg) を補正した
 #  最小/最大: logs/rom_20261210_181810.csv の実測 (端から 3deg 内側) を、オフセットに合わせてずらした値。
 #             report で出し直すと手で決めた値 (hip_roll の衝突よけなど) が消えるので注意 (腰は上半身なしで未測定)
 #  向き: pitch 系と足首は logs/rom_20261210_183247.csv (しゃがむ向き = +)、
@@ -69,18 +72,18 @@ Servo = namedtuple("Servo", "name side sid sign offset lo hi")
 #  名前              系統  ID  向き オフセット   最小   最大   [deg]
 _SERVO_TABLE = [
     ("waist_yaw",       "L",  0, +1,  +0.0,      -30,   30),   # 腰       Yaw   (上半身を左右にひねる)  左の基板につながっている
-    ("L_hip_yaw",       "L",  1, +1,  -1.3,      -90,   84),   # 左股関節 Yaw   (脚を内股/外股にひねる)
-    ("L_hip_roll",      "L",  2, +1,  +1.1,      -41,    1),   # 左股関節 Roll  (脚を横に開く/閉じる)  最大 1 (オフセット前の 3) は脚どうしの衝突よけ (機構的には +9 くらいまで動く)
-    ("L_hip_pitch",     "L",  3, +1,  +0.1,      -80,   98),   # 左股関節 Pitch (太ももを前後に振る)
-    ("L_knee",          "L",  4, +1,  +8.6,      -26,  126),   # 左膝     Pitch (膝を曲げ伸ばし)
-    ("L_ankle_out",     "L",  5, -1,  -3.9,      -90,   93),   # 左足首   外側モータ (並列リンク: Pitch/Roll を内側と協調)
-    ("L_ankle_in",      "L",  6, +1,  +3.8,     -112,   94),   # 左足首   内側モータ (並列リンク: Pitch/Roll を外側と協調)
-    ("R_hip_yaw",       "R",  7, +1,  +3.8,      -92,   87),   # 右股関節 Yaw   (脚を内股/外股にひねる)
-    ("R_hip_roll",      "R",  8, +1,  +0.8,       -1,   40),   # 右股関節 Roll  (脚を横に開く/閉じる)  最大は左に合わせて 44deg を端とした (測定では 66 まで動く)
+    ("L_hip_yaw",       "L",  1, +1,  -3.3,      -88,   86),   # 左股関節 Yaw   (脚を内股/外股にひねる)  0deg を上から見て時計回りに 2deg 補正 (オフセット -1.3 -> -3.3)
+    ("L_hip_roll",      "L",  2, +1,  -1.9,      -38,    4),   # 左股関節 Roll  (脚を横に開く/閉じる)  0deg を外側に 3deg 補正 (オフセット +1.1 -> -1.9)。最大 4 は脚どうしの衝突よけ (機構的には +12 くらいまで動く)
+    ("L_hip_pitch",     "L",  3, +1,  +3.1,      -83,   95),   # 左股関節 Pitch (太ももを前後に振る)  0deg を前側に 3deg 補正 (オフセット +0.1 -> +3.1)
+    ("L_knee",          "L",  4, +1,  +5.6,      -23,  129),   # 左膝     Pitch (膝を曲げ伸ばし)  0deg を伸ばす向きに 3deg 補正 (オフセット +8.6 -> +5.6)
+    ("L_ankle_out",     "L",  5, -1,  +6.1,      -80,  103),   # 左足首   外側モータ (並列リンク: Pitch/Roll を内側と協調)  0 をつま先を伸ばす向きに 10deg (モータ角) 補正 (オフセット -3.9 -> +6.1)
+    ("L_ankle_in",      "L",  6, +1,  -6.2,     -102,  104),   # 左足首   内側モータ (並列リンク: Pitch/Roll を外側と協調)  0 をつま先を伸ばす向きに 10deg (モータ角) 補正 (オフセット +3.8 -> -6.2)
+    ("R_hip_yaw",       "R",  7, +1,  +1.8,      -90,   89),   # 右股関節 Yaw   (脚を内股/外股にひねる)  0deg を上から見て時計回りに 2deg 補正 (オフセット +3.8 -> +1.8)
+    ("R_hip_roll",      "R",  8, +1,  +2.8,       -3,   38),   # 右股関節 Roll  (脚を横に開く/閉じる)  0deg を外側に 2deg 補正 (オフセット +0.8 -> +2.8)。最大は左に合わせて 44deg を端とした (測定では 66 まで動く)
     ("R_hip_pitch",     "R",  9, -1,  -4.2,      -91,   93),   # 右股関節 Pitch (太ももを前後に振る)
     ("R_knee",          "R", 10, -1,  +5.3,      -16,  140),   # 右膝     Pitch (膝を曲げ伸ばし)
-    ("R_ankle_out",     "R", 11, +1,  -5.8,      -93,  116),   # 右足首   外側モータ (並列リンク: Pitch/Roll を内側と協調)
-    ("R_ankle_in",      "R", 12, -1,  -6.3,     -104,   75),   # 右足首   内側モータ (並列リンク: Pitch/Roll を外側と協調)
+    ("R_ankle_out",     "R", 11, +1,  -14.8,      -84,  125),   # 右足首   外側モータ (並列リンク: Pitch/Roll を内側と協調)  0 をつま先を伸ばす向きに 9deg (モータ角) 補正 (オフセット -5.8 -> -14.8)
+    ("R_ankle_in",      "R", 12, -1,  +2.7,      -95,   84),   # 右足首   内側モータ (並列リンク: Pitch/Roll を外側と協調)  0 をつま先を伸ばす向きに 9deg (モータ角) 補正 (オフセット -6.3 -> +2.7)
 ]
 SERVOS = [Servo(*row) for row in _SERVO_TABLE]
 SERVO_NAMES = [s.name for s in SERVOS]
@@ -108,7 +111,7 @@ JOINT_NAMES = [n for n in SERVO_NAMES if "_ankle_" not in n]
 for side in ANKLES:
     JOINT_NAMES += [f"{side}_ankle_pitch", f"{side}_ankle_roll"]
 
-ZERO = {name: 0.0 for name in JOINT_NAMES}  # 全関節 0deg (脚がまっすぐ)
+ZERO = {name: 0.0 for name in JOINT_NAMES}  # 全関節 0deg = 各サーボがオフセット (基準値) の位置。脚がまっすぐ
 # 初期姿勢: 少しかがんだ姿勢。SERVOS 表のオフセットはこの姿勢を基準に取った (logs/rom_20261210_185249.csv)
 HOME = dict(ZERO)
 for side in ANKLES:
@@ -567,10 +570,11 @@ def cmd_ankle_meas(buses, args):
         print(f"{path} の続きから測ります (今 {len(rows)} 点)")
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    cur = free_all(buses)
-    if cur[so.name] is None or cur[si.name] is None:
-        sys.exit(f"{side} 足首のモータが応答しません ({so.name}: {cur[so.name]}, {si.name}: {cur[si.name]})")
-    print(f"""{side} 足首のモータ角と足首角の対応を測ります (全軸脱力しています)
+    # 測る足首のモータだけ脱力する。ほかの関節はそのまま (pose --keep で ZERO にしておけば、すねがまっすぐ固定される)
+    a, b = free_servo(buses, so.name), free_servo(buses, si.name)
+    if a is None or b is None:
+        sys.exit(f"{side} 足首のモータが応答しません ({so.name}: {a}, {si.name}: {b})")
+    print(f"""{side} 足首のモータ角と足首角の対応を測ります ({side} 足首のモータ 2 個だけ脱力。ほかの関節はそのまま)
   1. すねを鉛直にする (スマホで確認)。足が水平 (足首 0, 0) のときにスマホのアプリを 0 合わせしておくとよい
   2. 足首を手で傾けて押さえたまま Enter -> そのときのモータ角を記録
   3. 手を離してよいので、スマホの pitch と roll を入力 (つま先が上がる = pitch +, 足裏の左端が上がる = roll +)
@@ -708,7 +712,7 @@ def cmd_ankle(buses, args):
 
 def pose_targets(pose):
     """姿勢 (関節角) -> pose で動かすサーボのモータ角。
-    足首は ankle_IK.py が実機に合うまで、オフセットを取った HOME 姿勢のモータ角 0 に固定する
+    足首は ankle_IK.py が実機に合うまで、モータ角 0 (= オフセットの位置) に固定する
     (今の ankle_IK.py の寸法は仮の値で、足首角 -> モータ角 の変換が実機と合わないため)"""
     motors = {s.name: pose[s.name] for s in SERVOS if s.name in pose and s.name not in NOT_MOVED}
     for side in ANKLES:
@@ -717,14 +721,14 @@ def pose_targets(pose):
 
 
 def cmd_pose(buses, args):
-    """HOME (少しかがんだ初期姿勢) と ZERO (全関節 0deg) をキー入力で切り替える。姿勢はトルクで保持する"""
+    """HOME (少しかがんだ初期姿勢) と ZERO (脚まっすぐ) をキー入力で切り替える。姿勢はトルクで保持する"""
     names = list(pose_targets(HOME))
     free_all(buses)
     cur = None  # None = 脱力中 (次に動かすときに今の角度を読む)
     print("全軸脱力しました。ロボットは吊るすか台に載せておくこと")
-    print("※ 足首は ankle_IK.py ができるまで、どちらの姿勢でも HOME の角度のまま")
+    print("※ 足首は ankle_IK.py ができるまで、どちらの姿勢でもモータ角 0 (オフセットの位置) のまま")
     while True:
-        key = input("  h: HOME (股 5 / 膝 10 / 足首 5deg)  z: ZERO (全関節 0deg)  f: 脱力  q: 終了 > ").strip().lower()
+        key = input("  h: HOME (股 5 / 膝 10 / 足首 5deg)  z: ZERO (脚まっすぐ)  f: 脱力  q: 終了 > ").strip().lower()
         if key == "q":
             break
         if key == "f":

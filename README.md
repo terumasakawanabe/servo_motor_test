@@ -23,7 +23,7 @@ python legs.py calib    # 手で直立姿勢にしてオフセットを測る
 python legs.py check    # サーボを 1 個ずつ +10deg 動かして ID と向きを確認 (--id 4 で ID 4 だけ)
 python legs.py ankle    # 足首だけ: ピッチ / ロールを逆運動学で動かして確認
 python legs.py squat    # ホーム姿勢 → 屈伸 → ホーム → 脱力
-python legs.py pose     # HOME (股 5 / 膝 10 / 足首 5deg) と ZERO (全関節 0deg) を h / z で切り替え、f で脱力、q で終了
+python legs.py pose     # HOME (股 5 / 膝 10 / 足首 5deg) と ZERO (脚まっすぐ) を h / z で切り替え、f で脱力、q で終了
 python legs.py record   # 全軸脱力 → 手で動かした関節角を CSV に記録し、可動域を表示 (Ctrl+C で終了)
 python legs.py report logs/rom_XXXX.csv   # 記録した CSV から可動域を計算し直す (サーボ不要)
 python legs.py ankle_meas --side L        # 足首を脱力 → 手で傾けてスマホで測った角度とモータ角を組で記録
