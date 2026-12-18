@@ -4,13 +4,14 @@
   python legs.py scan            R/L 両方のポートでサーボの ID を探し、SERVOS 表と食い違いがないか確認
   python legs.py calib           手で直立姿勢にして offset を測る
   python legs.py check           サーボを 1 個ずつ +10deg 動かして ID と向きを確認 (--id 4 で ID 4 だけ)
-  python legs.py ankle_IK           足首だけ: ピッチ/ロールを逆運動学で動かして確認
+  python legs.py ankle          足首だけ: ピッチ/ロールを逆運動学で動かして確認
   python legs.py squat           ホーム姿勢 -> 屈伸 -> ホーム -> 脱力 <-ひとまずいらないのでコメントアウト
   python legs.py pose            HOME (股 5 / 膝 10 / 足首 5deg) と ZERO (脚まっすぐ) を h / z で切り替える
   python legs.py record          全軸脱力してすぐ記録開始 -> 手で動かした関節角を CSV に記録し、可動域を表示 (Ctrl+C で終了)
   python legs.py report FILE     記録した CSV から可動域を計算し直す (サーボ不要。向き/オフセットを直した後に)
   python legs.py ankle_meas --side L   足首を脱力 -> 手で傾けてスマホで測った角度とモータ角を組で記録 -> 式を当てはめる
   python legs.py ankle_fit FILE  ankle_meas の CSV から式を当てはめ直す (サーボ不要)
+  python legs.py ankle_fit FILE --use   その測定を足首の逆運動学に使う (ankle_data/ にコピー)
   オプション: --port-r COM5 --port-l COM6 (none でその側を使わない)  --baud 1250000
              --amp 15 (屈伸の深さ[deg])  --keep (終了時に脱力しない)
 
@@ -21,6 +22,7 @@
   関節空間 (pose)   : hip_pitch, knee, ankle_pitch, ankle_roll ... 人が考える角度
   サーボ空間 (servo): 実際の 13 個のモータの角度
   足首以外は 関節角 = モータ角。足首は ankle_IK.py の逆運動学で 2 モータ角に変換する。
+  足首の式は ankle_data/ankle_{L,R}.csv の実測から起動時に作る (ない側の足首は関節空間で動かせない)。
 
 関節角の向きの約束:
   hip_pitch  + : 太ももが前に上がる
@@ -35,6 +37,7 @@ import argparse
 import csv
 import math
 import os
+import shutil
 import sys
 import time
 from collections import namedtuple
@@ -45,7 +48,7 @@ import serial
 from serial.tools import list_ports
 
 import ankle_fit
-from ankle_IK import LEFT_ANKLE_GEOM, RIGHT_ANKLE_GEOM, ParallelAnkle
+from ankle_IK import FittedAnkle
 from ics import POS_MAX, ICSBus, pos_to_deg
 
 # ---------------------------------------------------------------------------
@@ -104,7 +107,8 @@ _check_table()
 
 # 足首 (関節空間) の可動範囲 [deg]
 ANKLE_LIMITS = {"pitch": (-40, 30), "roll": (-20, 20)}
-ANKLES = {"L": ParallelAnkle(LEFT_ANKLE_GEOM), "R": ParallelAnkle(RIGHT_ANKLE_GEOM)}
+# 足首の逆運動学 (ankle_IK.FittedAnkle)。main() で ankle_data/ の実測から作る。実測がない側は None
+ANKLES = {"L": None, "R": None}
 
 # 関節空間の名前一覧 (足首モータ 2 個 -> ankle_pitch, ankle_roll)
 JOINT_NAMES = [n for n in SERVO_NAMES if "_ankle_" not in n]
@@ -143,6 +147,8 @@ def pose_to_motors(pose):
             continue
         if p is None or r is None:
             raise ValueError(f"{side} 足首はピッチとロールを両方指定してください")
+        if ank is None:
+            raise ValueError(f"{side} 足首の式がありません (ankle_meas で測って ankle_fit FILE --use)")
         p = clamp(p, *ANKLE_LIMITS["pitch"])
         r = clamp(r, *ANKLE_LIMITS["roll"])
         motors[f"{side}_ankle_out"], motors[f"{side}_ankle_in"] = ank.ik(p, r)
@@ -155,7 +161,7 @@ def motors_to_pose(motors, quiet=False):
     for side, ank in ANKLES.items():
         a, b = motors.get(f"{side}_ankle_out"), motors.get(f"{side}_ankle_in")
         p = r = None
-        if a is not None and b is not None:
+        if ank is not None and a is not None and b is not None:
             try:
                 p, r = ank.fk(a, b)
             except ValueError as e:
@@ -378,7 +384,7 @@ def print_rom_report(tr, duration):
         w = tr.width(k)
         print(f"  {k:<15} {_f(tr.lo.get(k))}  {_f(tr.hi.get(k))}  {'    ---' if w is None else f'{w:7.1f}'}"
               f"    {cur_lo:5} ~ {cur_hi:<5}  {tr.lost[k]:5d}   {note}")
-    print("  ※ 足首の pitch/roll は ankle_IK.py の寸法から順運動学で計算 (寸法が仮の値なら参考程度)")
+    print("  ※ 足首の pitch/roll は実測の式 (ankle_data/) から計算。式がない側は ---")
     print("  ※ 「!!」は各関節を端まで動かした前提。表の範囲が機構の限界を超えていると当たって止まる")
 
     print(f"\nSERVOS 表用 (測った端から {ROM_MARGIN:g}deg 内側。系統/ID/向き/オフセットは今の表のまま):")
@@ -555,6 +561,40 @@ def ankle_points(side, rows):
     return [(raw_to_motor(so, a), raw_to_motor(si, b), p, r) for p, r, a, b in rows]
 
 
+# 足首の逆運動学に使う測定 (ankle_fit FILE --use でここにコピーする。logs/ と違って git で管理する)
+ANKLE_DATA_DIR = Path(__file__).resolve().parent / "ankle_data"
+
+
+def ankle_data_path(side):
+    return ANKLE_DATA_DIR / f"ankle_{side}.csv"
+
+
+def load_ankle_models():
+    """ankle_data/ の測定から足首の式を作って ANKLES に入れる。測定がない側は None のまま
+    CSV はサーボの生の角度なので、足首モータのオフセットを後で変えても測り直さなくてよい
+    (オフセットは名前を付け替えるだけで、足首の実際の角度は式が決める)"""
+    for side in ANKLES:
+        path = ankle_data_path(side)
+        if not path.exists():
+            continue
+        file_side, rows = load_ankle_csv(path)
+        try:
+            if file_side != side:
+                raise ValueError(f"{file_side} 足首の測定が入っている")
+            ANKLES[side] = FittedAnkle(ankle_points(side, rows))
+        except ValueError as e:
+            print(f"!! {path} を {side} 足首の式に使えません: {e}")
+
+
+def print_ankle_models(motor0_note=False):
+    for side, ank in ANKLES.items():
+        if ank is None:
+            print(f"  {side} 足首: 式なし (ankle_meas で測って ankle_fit FILE --use で作る)"
+                  + (" -> モータ角 0 (オフセットの位置) のまま" if motor0_note else ""))
+        else:
+            print(f"  {side} 足首: {ank.describe()}")
+
+
 def cmd_ankle_meas(buses, args):
     """足首を脱力 -> 手で傾けて Enter -> スマホの値を入力 を繰り返し、最後に式を当てはめる"""
     side = args.side
@@ -619,12 +659,37 @@ def cmd_ankle_meas(buses, args):
     if rows:
         print(f"\n{len(rows)} 点を保存しました: {path}")
     ankle_fit.report(ankle_points(side, rows), f"{side} 足首")
+    if rows:
+        print(f"\nこの測定を足首の逆運動学に使うなら: python legs.py ankle_fit {path} --use")
 
 
 def cmd_ankle_fit(args):
     """ankle_meas の CSV から式を当てはめ直す (サーボにはつながない)"""
     side, rows = load_ankle_csv(args.file)
-    ankle_fit.report(ankle_points(side, rows), f"{side} 足首 ({args.file})")
+    points = ankle_points(side, rows)
+    ankle_fit.report(points, f"{side} 足首 ({args.file})")
+    if not args.use:
+        return
+    try:
+        ank = FittedAnkle(points)
+    except ValueError as e:
+        sys.exit(f"\nこの測定は使えません: {e}")
+    dst = ankle_data_path(side)
+    if dst.exists() and dst.resolve() == Path(args.file).resolve():
+        print(f"\n{dst} はすでに使われています")
+    else:
+        replaced = dst.exists()
+        dst.parent.mkdir(exist_ok=True)
+        shutil.copyfile(args.file, dst)
+        print(f"\n{dst} にコピーしました{' (前の測定と置き換え)' if replaced else ''}")
+    print(f"これから pose / ankle / record の {side} 足首はこの式を使います: {ank.describe()}")
+    for name, pose in POSES.items():
+        p, r = pose[f"{side}_ankle_pitch"], pose[f"{side}_ankle_roll"]
+        try:
+            mo, mi = ank.ik(p, r)
+            print(f"  {name.upper():4} (足首 pitch {p:+g}, roll {r:+g}) -> モータ out {mo:+.1f}, in {mi:+.1f}")
+        except ValueError as e:
+            print(f"  {name.upper():4}: {e}")
 
 
 # ---------------------------------------------------------------------------
@@ -690,43 +755,61 @@ def cmd_check(buses, args):
 
 def cmd_ankle(buses, args):
     """足首だけ関節空間で動かす (逆運動学と寸法・向きの確認用)"""
+    print_ankle_models()
     pose = motors_to_pose(free_all(buses))
-    for side in ANKLES:
+    for side, ank in ANKLES.items():
         P, R = f"{side}_ankle_pitch", f"{side}_ankle_roll"
+        if ank is None:
+            print(f"{side} 足首: 式がないのでスキップ")
+            continue
         if pose[P] is None:
             print(f"{side} 足首: 読めないのでスキップ")
             continue
         print(f"{side} 足首 現在: pitch {pose[P]:+.1f}, roll {pose[R]:+.1f}")
+        seq = [(0, 0), (args.amp, 0), (-args.amp, 0), (0, 0), (0, args.amp), (0, -args.amp), (0, 0)]
+        try:  # 動かす前に全部モータ角に直せるか確かめる
+            targets = [pose_to_motors({P: p, R: r}) for p, r in seq]
+        except ValueError as e:
+            print(f"  {e} -> スキップ (--amp を小さくする)")
+            continue
         input(f"{side} 足首を 0 -> つま先上げ/下げ -> 左端上げ/下げ の順に動かします。Enter で実行")
         cur = {P: pose[P], R: pose[R]}
-        seq = [(0, 0), (args.amp, 0), (-args.amp, 0), (0, 0), (0, args.amp), (0, -args.amp), (0, 0)]
-        for p, r in seq:
-            nxt = {P: p, R: r}
-            print(f"  -> pitch {p:+.0f}, roll {r:+.0f}  (モータ {ANKLES[side].ik(p, r)[0]:+.1f}, "
-                  f"{ANKLES[side].ik(p, r)[1]:+.1f})")
-            move(buses, cur, nxt, 1.0)
-            cur = nxt
+        try:
+            for (p, r), m in zip(seq, targets):
+                nxt = {P: p, R: r}
+                print(f"  -> pitch {p:+.0f}, roll {r:+.0f}  (モータ out {m[f'{side}_ankle_out']:+.1f}, "
+                      f"in {m[f'{side}_ankle_in']:+.1f})")
+                move(buses, cur, nxt, 1.0)
+                cur = nxt
+        except ValueError as e:  # 脱力中の足首が測った範囲の外にあったときなど
+            print(f"  {e} -> 中止")
         for s in (f"{side}_ankle_out", f"{side}_ankle_in"):
             free_servo(buses, s)
 
 
 def pose_targets(pose):
     """姿勢 (関節角) -> pose で動かすサーボのモータ角。
-    足首は ankle_IK.py が実機に合うまで、モータ角 0 (= オフセットの位置) に固定する
-    (今の ankle_IK.py の寸法は仮の値で、足首角 -> モータ角 の変換が実機と合わないため)"""
+    足首は実測の式 (ANKLES) があれば逆運動学で、なければモータ角 0 (= オフセットの位置) にする"""
     motors = {s.name: pose[s.name] for s in SERVOS if s.name in pose and s.name not in NOT_MOVED}
-    for side in ANKLES:
-        motors[f"{side}_ankle_out"] = motors[f"{side}_ankle_in"] = 0.0
+    for side, ank in ANKLES.items():
+        if ank is None:
+            motors[f"{side}_ankle_out"] = motors[f"{side}_ankle_in"] = 0.0
+        else:
+            motors.update(pose_to_motors({k: pose[k] for k in (f"{side}_ankle_pitch", f"{side}_ankle_roll")}))
     return motors
 
 
 def cmd_pose(buses, args):
     """HOME (少しかがんだ初期姿勢) と ZERO (脚まっすぐ) をキー入力で切り替える。姿勢はトルクで保持する"""
-    names = list(pose_targets(HOME))
+    try:
+        goals = {name: pose_targets(pose) for name, pose in POSES.items()}
+    except ValueError as e:
+        sys.exit(f"姿勢をモータ角に直せません: {e}")
+    names = list(goals["home"])
     free_all(buses)
     cur = None  # None = 脱力中 (次に動かすときに今の角度を読む)
     print("全軸脱力しました。ロボットは吊るすか台に載せておくこと")
-    print("※ 足首は ankle_IK.py ができるまで、どちらの姿勢でもモータ角 0 (オフセットの位置) のまま")
+    print_ankle_models(motor0_note=True)
     while True:
         key = input("  h: HOME (股 5 / 膝 10 / 足首 5deg)  z: ZERO (脚まっすぐ)  f: 脱力  q: 終了 > ").strip().lower()
         if key == "q":
@@ -748,13 +831,17 @@ def cmd_pose(buses, args):
                 continue
             cur, duration = {n: now[n] for n in names}, 3.0
         name = "home" if key == "h" else "zero"
-        goal = pose_targets(POSES[name])
+        goal = goals[name]
         print(f"  {name.upper()} へ ({duration:g} 秒)")
         move(buses, cur, goal, duration, send=send_motors)
         cur = goal
 
 
 def cmd_squat(buses, args):
+    if None in ANKLES.values():
+        print_ankle_models()
+        print("足首の式がない側があるので中止")
+        return
     cur = motors_to_pose(free_all(buses))
     missing = [n for n, v in cur.items() if v is None]
     if missing:
@@ -807,6 +894,7 @@ def main():
     p.add_argument("--out", help="record / ankle_meas の保存先 CSV (省略時は logs/ に日時の名前で。"
                                  "ankle_meas で既存のファイルを指定すると続きから)")
     p.add_argument("--side", choices=list(ANKLES), help="ankle_meas で測る足首")
+    p.add_argument("--use", action="store_true", help="ankle_fit: その CSV を足首の逆運動学に使う (ankle_data/ にコピー)")
     args = p.parse_args()
     if args.id is not None:
         unknown = set(args.id) - {s.sid for s in SERVOS}
@@ -816,6 +904,10 @@ def main():
         p.error(f"CSV ファイルの指定は {' / '.join(offline)} のときだけ (そのときは必須)")
     if args.command == "ankle_meas" and args.side is None:
         p.error("ankle_meas には --side L か --side R を指定してください")
+    if args.use and args.command != "ankle_fit":
+        p.error("--use は ankle_fit のときだけ")
+
+    load_ankle_models()
 
     if args.command in offline:
         offline[args.command](args)

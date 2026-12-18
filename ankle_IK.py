@@ -1,131 +1,71 @@
-"""並列リンク足首 (2モータ + クランク + ロッド) の逆運動学 / 順運動学
+"""並列リンク足首の逆運動学 (足首角 -> モータ角) / 順運動学 (モータ角 -> 足首角)
 
-構造 (Unitree H1/G1 などと同じタイプ):
-  すねに 2 つのモータ。それぞれクランク(腕)を回し、ロッドで足の後ろ側を押し引きする。
-  足首はユニバーサルジョイント (すね側にピッチ軸、その先にロール軸)。
-  2 つのモータを同じ向きに回す -> ピッチ、逆向き -> ロール (近似的には)。
+機構の寸法や形は使わず、実測 (legs.py ankle_meas) に当てはめた式で変換する。
+  測定点 (out, in, pitch, roll) に ankle_fit.py で「足首角 = モータ角の多項式」を当てはめる
+  順運動学: その式をそのまま計算
+  逆運動学: 足首角が近い測定点のモータ角から始めて、式をニュートン法で逆に解く
+次数は 1点抜きの誤差で自動で選ぶ (ankle_fit.choose_order)。測った範囲から大きく外れる姿勢は ValueError。
 
-座標系 (すねに固定, 原点 = 足首の十字軸の中心) [mm]
-  x: 前, y: 左, z: 上
+角度の約束:
   pitch + : つま先が上がる
-  roll  + : x 軸まわり右ねじ (足裏の左端が上がる)
-  motor + : 「つま先を上げる向き」と同じ向きにクランクが回る方向 (y 軸まわり負回転)
-            実際のサーボの向きとの違いは legs.py の sign で吸収する
-
-各モータのパラメータ (すべて足首 0,0 / モータ 0deg のときの値):
-  axis  : モータ軸(クランク回転中心)の位置。軸の向きは y 軸と平行とする
-  crank : axis から見たクランク先端(ロッド上端のボールジョイント)のベクトル
-  foot  : ロッド下端(足側のボールジョイント)の位置 (足に固定された点)
-ロッド長は 0 姿勢での距離から自動計算する -> 足首 (0,0) のときモータ角は (0,0)。
+  roll  + : 足裏の左端が上がる
+  モータ角 は legs.py の SERVOS 表の向き/オフセットで換算した角度 (out = 外側, in = 内側のモータ)
 """
-import math
+import ankle_fit
 
 
-def _ry(t, v):  # y 軸まわり回転 (右ねじ, t>0 で x が下を向く)
-    c, s = math.cos(t), math.sin(t)
-    return (c * v[0] + s * v[2], v[1], -s * v[0] + c * v[2])
+class FittedAnkle:
+    MOTOR_MARGIN = 10.0  # 逆運動学の答えが、測ったモータ角の範囲からこれ以上外れたら失敗にする [deg]
 
+    def __init__(self, points, order=None):
+        """points: [(out, in, pitch, roll), ...] [deg]。order を省略すると 1点抜きの誤差で選ぶ
+        点が足りない / pitch と roll の両方に散らばっていないときは ValueError"""
+        self.points = list(points)
+        fits = ankle_fit.fit_all(self.points)
+        if order is None and fits:
+            order = ankle_fit.choose_order(fits)
+        if order not in fits:
+            raise ValueError(f"{len(self.points)} 点では式を当てはめられません "
+                             "(10 点以上、pitch だけ / roll だけ / 両方 を混ぜて測る)")
+        self.order = order
+        self.fit = fits[order]
+        self.pc, self.rc = self.fit["pitch"]["coef"], self.fit["roll"]["coef"]
+        outs, ins = [p[0] for p in self.points], [p[1] for p in self.points]
+        self.motor_range = ((min(outs), max(outs)), (min(ins), max(ins)))
 
-def _rx(t, v):  # x 軸まわり回転 (右ねじ)
-    c, s = math.cos(t), math.sin(t)
-    return (v[0], c * v[1] - s * v[2], s * v[1] + c * v[2])
+    def describe(self):
+        f = self.fit
+        return (f"実測 {len(self.points)} 点の {self.order} 次式 "
+                f"(1点抜きの誤差 pitch {f['pitch']['loo']:.1f} / roll {f['roll']['loo']:.1f} deg)")
 
+    def fk(self, m_out, m_in):
+        """モータ角 [deg] -> (pitch, roll) [deg]"""
+        o = self.order
+        return ankle_fit.evaluate(self.pc, m_out, m_in, o), ankle_fit.evaluate(self.rc, m_out, m_in, o)
 
-def _sub(a, b):
-    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-
-
-def _dot(a, b):
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
-def mirror_y(geom):
-    """左脚の幾何を y 反転して右脚用にする"""
-    return [{k: (v[0], -v[1], v[2]) for k, v in m.items()} for m in geom]
-
-
-class ParallelAnkle:
-    def __init__(self, geom):
-        """geom: [motor0, motor1], 各 {"axis": (x,y,z), "crank": (x,y,z), "foot": (x,y,z)}"""
-        self.motors = []
-        for m in geom:
-            axis, crank, foot = m["axis"], m["crank"], m["foot"]
-            tip = tuple(a + c for a, c in zip(axis, crank))
-            rod = math.dist(foot, tip)
-            self.motors.append((axis, crank, foot, rod))
-
-    @staticmethod
-    def _foot_point(foot, pitch, roll):
-        # すね -> (ピッチ) -> (ロール) -> 足 の順。つま先上げ = y 軸まわり負回転
-        return _ry(-pitch, _rx(roll, foot))
-
-    def ik_rad(self, pitch, roll):
-        """足首角 [rad] -> モータ角 [rad] のタプル。届かない姿勢なら ValueError"""
-        out = []
-        for axis, c, foot, rod in self.motors:
-            d = _sub(self._foot_point(foot, pitch, roll), axis)
-            # |d - Ry(phi) c|^2 = rod^2  ->  P cos(phi) + Q sin(phi) = K
-            P = d[0] * c[0] + d[2] * c[2]
-            Q = d[0] * c[2] - d[2] * c[0]
-            K = (_dot(d, d) + _dot(c, c) - rod * rod) / 2 - d[1] * c[1]
-            R = math.hypot(P, Q)
-            if R < 1e-9 or abs(K) > R:
-                raise ValueError(f"足首 pitch={math.degrees(pitch):.1f} roll={math.degrees(roll):.1f} には届きません")
-            base, delta = math.atan2(Q, P), math.acos(K / R)
-            # 2 つの解のうち 0 に近い方 (= 組み立てた姿勢に近い方) を採用
-            phi = min((base + delta, base - delta),
-                      key=lambda a: abs(math.atan2(math.sin(a), math.cos(a))))
-            phi = math.atan2(math.sin(phi), math.cos(phi))
-            out.append(-phi)  # motor + = つま先上げ方向 = y 軸まわり負回転
-        return tuple(out)
-
-    def ik(self, pitch_deg, roll_deg):
-        """足首角 [deg] -> (motor0, motor1) [deg]"""
-        t = self.ik_rad(math.radians(pitch_deg), math.radians(roll_deg))
-        return tuple(math.degrees(a) for a in t)
-
-    def fk(self, m0_deg, m1_deg, guess=(0.0, 0.0), tol=1e-6, max_iter=30):
-        """モータ角 [deg] -> (pitch, roll) [deg]。ヤコビアンの逆行列でニュートン法"""
-        target = (math.radians(m0_deg), math.radians(m1_deg))
-        x = [math.radians(guess[0]), math.radians(guess[1])]
-        h = 1e-6
+    def ik(self, pitch, roll, tol=1e-4, max_iter=50):
+        """足首角 [deg] -> (out, in) モータ角 [deg]。測った範囲から外れる / 解けないときは ValueError"""
+        o = self.order
+        # 足首角がいちばん近い測定点のモータ角から始める (式が曲がっていても、そこからなら正しい解に向かう)
+        a, b = min(self.points, key=lambda pt: (pt[2] - pitch) ** 2 + (pt[3] - roll) ** 2)[:2]
         for _ in range(max_iter):
-            f = self.ik_rad(*x)
-            e = (f[0] - target[0], f[1] - target[1])
-            if max(abs(e[0]), abs(e[1])) < tol:
-                # ニュートン法は 1 周ずれた解などにも収束しうる。実機では取りえない角度は失敗扱い
-                if max(abs(x[0]), abs(x[1])) > math.pi / 2:
-                    raise ValueError("順運動学が ±90deg を超える解に収束 (寸法かモータ角がおかしい)")
-                return math.degrees(x[0]), math.degrees(x[1])
-            fp = self.ik_rad(x[0] + h, x[1])
-            fr = self.ik_rad(x[0], x[1] + h)
-            # J = d(motor)/d(pitch, roll)
-            a, b = (fp[0] - f[0]) / h, (fr[0] - f[0]) / h
-            c, d = (fp[1] - f[1]) / h, (fr[1] - f[1]) / h
-            det = a * d - b * c
-            if abs(det) < 1e-12:
-                raise ValueError("特異姿勢付近で順運動学が解けません")
-            x[0] -= (d * e[0] - b * e[1]) / det
-            x[1] -= (-c * e[0] + a * e[1]) / det
-        raise ValueError("順運動学が収束しません")
-
-
-# ---------------------------------------------------------------------------
-# 寸法 [mm]  ※ 仮の値。実機の CAD から測って書き換える
-#   motor0 = 外側(左脚なら +y 側)のモータ, motor1 = 内側のモータ
-# ---------------------------------------------------------------------------
-LEFT_ANKLE_GEOM = [
-    {"axis": (0.0, +25.0, 100.0), "crank": (-30.0, 0.0, 0.0), "foot": (-30.0, +25.0, -15.0)},
-    {"axis": (0.0, -25.0, 100.0), "crank": (-30.0, 0.0, 0.0), "foot": (-30.0, -25.0, -15.0)},
-]
-RIGHT_ANKLE_GEOM = mirror_y(LEFT_ANKLE_GEOM)
-
-
-if __name__ == "__main__":
-    # 実機なしで寸法の確認: 足首角 -> モータ角 -> 足首角 (戻るか)
-    ank = ParallelAnkle(LEFT_ANKLE_GEOM)
-    print(" pitch   roll | motor0  motor1 | FK pitch  roll")
-    for p, r in [(0, 0), (20, 0), (-20, 0), (0, 15), (0, -15), (20, 10), (-30, -10)]:
-        m = ank.ik(p, r)
-        fp, fr = ank.fk(*m)
-        print(f"{p:6.1f} {r:6.1f} | {m[0]:6.1f}  {m[1]:6.1f} | {fp:7.2f} {fr:6.2f}")
+            ep, er = self.fk(a, b)
+            ep, er = ep - pitch, er - roll
+            if abs(ep) < tol and abs(er) < tol:
+                break
+            (pa, pb), (ra, rb) = ankle_fit.gradient(self.pc, a, b, o), ankle_fit.gradient(self.rc, a, b, o)
+            det = pa * rb - pb * ra
+            if abs(det) < 1e-9:
+                raise ValueError(f"足首 pitch={pitch:.1f} roll={roll:.1f}: 式が特異で解けません")
+            da, db = (rb * ep - pb * er) / det, (-ra * ep + pa * er) / det
+            step = max(abs(da), abs(db))
+            if step > 20.0:  # 1 回に大きく飛ばない
+                da, db = da * 20.0 / step, db * 20.0 / step
+            a, b = a - da, b - db
+        else:
+            raise ValueError(f"足首 pitch={pitch:.1f} roll={roll:.1f}: 逆運動学が収束しません")
+        for v, (lo, hi), name in ((a, self.motor_range[0], "out"), (b, self.motor_range[1], "in")):
+            if not lo - self.MOTOR_MARGIN <= v <= hi + self.MOTOR_MARGIN:
+                raise ValueError(f"足首 pitch={pitch:.1f} roll={roll:.1f}: モータ {name} = {v:.1f}deg は"
+                                 f"測った範囲 ({lo:.0f}~{hi:.0f}) から外れます")
+        return a, b

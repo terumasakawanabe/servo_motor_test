@@ -23,6 +23,18 @@ def evaluate(coef, a, b, order):
     return sum(c * t for c, t in zip(coef, terms(a, b, order)))
 
 
+def gradient(coef, a, b, order):
+    """evaluate の a, b での偏微分 (モータ角 1deg あたりの足首角 [deg])"""
+    x, y = a / SCALE, b / SCALE
+    ga = gb = 0.0
+    for c, (i, j) in zip(coef, ((d - j, j) for d in range(order + 1) for j in range(d + 1))):
+        if i:
+            ga += c * i * x ** (i - 1) * y ** j
+        if j:
+            gb += c * j * x ** i * y ** (j - 1)
+    return ga / SCALE, gb / SCALE
+
+
 def _inverse(m):
     """正方行列の逆行列 (ガウス・ジョルダン法)。ほぼ特異なら None"""
     n = len(m)
@@ -69,6 +81,19 @@ def fit(points, order):
     return out
 
 
+def fit_all(points):
+    """当てはめられる次数すべて {次数: fit の結果}"""
+    fits = {order: fit(points, order) for order in ORDERS}
+    return {o: f for o, f in fits.items() if f is not None}
+
+
+def choose_order(fits):
+    """1点抜きの誤差 (pitch と roll の悪い方) が一番よいものの 1 割増し以内で、いちばん低い次数"""
+    worst = {o: max(f["pitch"]["loo"], f["roll"]["loo"]) for o, f in fits.items()}
+    best = min(worst.values())
+    return min(o for o in fits if worst[o] <= best * 1.1)
+
+
 def report(points, label):
     n = len(points)
     if n == 0:
@@ -81,14 +106,13 @@ def report(points, label):
     print(f"\n=== {label}: {n} 点   足首 pitch {span(2)}, roll {span(3)} / モータ out {span(0)}, in {span(1)} ===")
     print("  式        係数    pitch の誤差 [deg]           roll の誤差 [deg]")
     print("                      RMS /  最大 / 1点抜き        RMS /  最大 / 1点抜き")
-    fits = {}
+    fits = fit_all(points)
     for order in ORDERS:
         k = len(terms(0, 0, order))
-        f = fit(points, order)
+        f = fits.get(order)
         if f is None:
             print(f"  {order} 次       {k:3d}    当てはめられない ({k + 1} 点以上、pitch と roll の両方に散らばった点が必要)")
             continue
-        fits[order] = f
         cells = "      ".join(f"{f[a]['rms']:5.2f} / {f[a]['max']:5.2f} / {f[a]['loo']:7.2f}"
                               for a in ("pitch", "roll"))
         print(f"  {order} 次{'(行列)' if order == 1 else '      '} {k:3d}    {cells}")
@@ -96,10 +120,9 @@ def report(points, label):
         return
     print("  ※ 誤差 = スマホで測った足首角 - 式で計算した足首角。「1点抜き」はその点を使わずに当てはめたときの誤差で、")
     print("    測っていない姿勢での誤差の目安。次数を上げても 1点抜き が下がらなければ、それ以上はばらつきを拾っているだけ")
-    worst = {o: max(f["pitch"]["loo"], f["roll"]["loo"]) for o, f in fits.items()}
-    best = min(worst.values())
-    pick = min(o for o in fits if worst[o] <= best * 1.1)
-    print(f"  -> おすすめ: {pick} 次 (1点抜きの誤差 約 {worst[pick]:.2f} deg)")
+    pick = choose_order(fits)
+    loo = max(fits[pick]["pitch"]["loo"], fits[pick]["roll"]["loo"])
+    print(f"  -> おすすめ: {pick} 次 (1点抜きの誤差 約 {loo:.2f} deg)。ankle_IK.py の FittedAnkle はこの次数を使う")
     if n < 15:
         print(f"  ※ まだ {n} 点。2 次・3 次の式を信用するには 20 点くらい、端の近くや pitch と roll を両方傾けた点も欲しい")
 
